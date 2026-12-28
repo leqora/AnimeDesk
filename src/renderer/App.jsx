@@ -23,6 +23,7 @@ import { PlayerReconnecting } from './components/PlayerReconnecting.jsx'
 import { ErrorBoundary } from './components/ErrorBoundary.jsx'
 import { nextEpisodeNumber } from '../shared/player.js'
 import { normalizeTitle } from '../shared/domain.js'
+import { canPlay } from '../shared/health.js'
 import { returnTarget } from './nav/returnTarget.js'
 import { createSound } from './sound.js'
 import { useNavigation, RouteStateContext } from './nav/useNavigation.js'
@@ -490,7 +491,7 @@ export default function App({ api, sound: injectedSound }) {
 
   if (!settings) return bootFailed ? <BootError onRetry={loadSettings} /> : null
   settingsRef.current = settings
-  const ready = health.light === 'green'
+  const ready = canPlay(health)
   const updateSettings = async (patch) => setSettings(await api.settings.update(patch))
   const onImported = (next) => {
     setSettings(next)

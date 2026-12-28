@@ -13,6 +13,7 @@
   "health.updating": "Ažuriranje…",
   "health.missing-tools": "Potrebna instalacija",
   "health.source-down": "Izvor trenutno ne radi — čeka se popravka od ani-cli tima",
+  "health.source-slow": "Izvor je spor — epizoda može da krene tek za minut",
   "health.offline": "Nema internet konekcije",
   "health.recheck": "Proveri ponovo",
   "health.openWizard": "Otvori instalaciju",

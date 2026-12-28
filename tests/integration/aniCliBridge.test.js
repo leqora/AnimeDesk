@@ -110,7 +110,7 @@ describeBash('AniCliBridge with fake ani-cli', () => {
     expect(entry.path.startsWith(path.join(dir, 'Re Zero Fate'))).toBe(true)
   })
   it('selfTest passes when a link is printed', async () => {
-    expect(await bridge.selfTest()).toBe(true)
+    expect(await bridge.selfTest()).toBe('ok')
   })
   it('throws tools-missing when ani-cli is not installed', () => {
     const b = createAniCliBridge({ toolManager: { toolPaths: () => ({ bash: BASH, aniCli: null, gitRoot: null }) }, server, bridges: BRIDGES, getSettings: () => DEFAULT_SETTINGS, historyDir: tmp })

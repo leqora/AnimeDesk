@@ -5,6 +5,7 @@ const LIGHT = {
   ok: 'green',
   checking: 'yellow',
   updating: 'yellow',
+  'source-slow': 'yellow',
   'missing-tools': 'red',
   'source-down': 'red',
   offline: 'red',
@@ -36,7 +37,7 @@ export function createHealthCheck({
   let running = null
 
   const set = (s) => { state = s; onState(s); return s }
-  const safeTest = async () => { try { return await aniCli.selfTest() } catch { return false } }
+  const safeTest = async () => { try { return await aniCli.selfTest() } catch { return 'failed' } }
   const versionOf = (id) => (typeof toolManager.version === 'function' ? toolManager.version(id) : null)
   const fingerprint = () => toolFingerprint(versionOf)
   const warn = (what, e) => console.warn(`[health] ${what} failed:`, e?.message ?? e)
@@ -61,11 +62,12 @@ export function createHealthCheck({
 
   // One update lock: updates never overlap; a rejection does not poison the chain.
   let updateChain = Promise.resolve()
-  async function updateTools({ waitForIdle = true, onProgress, onBusy } = {}) {
+  async function updateTools({ waitForIdle = true, onProgress, onBusy, onStart } = {}) {
     // Wait before joining the lock so a user-triggered (no-wait) update never queues behind a waiter.
     if (waitForIdle) await waitIdle(onBusy)
     const job = updateChain.then(async () => {
       if (waitForIdle) await waitIdle(onBusy) // guards a session started meanwhile
+      if (onStart) onStart()
       return onProgress ? toolManager.updateAll(AUTO_UPDATE_TOOLS, onProgress) : toolManager.updateAll(AUTO_UPDATE_TOOLS)
     })
     updateChain = job.catch(() => {})
@@ -79,20 +81,34 @@ export function createHealthCheck({
     set(trusted ? healthState('ok', { pending: true }) : healthState('checking'))
     if (!(await isOnline())) return set(healthState('offline'))
     const before = fingerprint()
-    if (await safeTest()) {
+    const first = await safeTest()
+    if (first === 'ok') {
       writeRecord(before)
       return set(healthState('ok'))
     }
-    set(healthState('updating'))
+    if (first === 'timeout') return set(healthState('source-slow'))
+    // While only waiting for sessions to end, playing stays allowed; the update itself blocks it.
+    const setWaiting = () => { if (!state.waiting) set(healthState('updating', { waiting: true })) }
     try {
-      const updated = await updateTools({ onBusy: () => { try { onWaitIdle() } catch (e) { warn('onWaitIdle', e) } } })
+      const job = updateTools({
+        onBusy: () => {
+          setWaiting()
+          try { onWaitIdle() } catch (e) { warn('onWaitIdle', e) }
+        },
+        onStart: () => { if (state.waiting) set(healthState('updating')) },
+      })
+      // updateTools polls once synchronously, so a busy start has already reported 'waiting' here.
+      if (!state.waiting) set(healthState('updating'))
+      const updated = await job
       // Someone else may have updated while we waited.
       const after = fingerprint()
       if (updated.length > 0 || HEALTH_TOOLS.some((id) => after[id] !== before[id])) {
-        if (await safeTest()) {
+        const second = await safeTest()
+        if (second === 'ok') {
           writeRecord(after)
           return set(healthState('ok'))
         }
+        if (second === 'timeout') return set(healthState('source-slow'))
       }
     } catch {
       // fall through to source-down

@@ -13,6 +13,7 @@
   "health.updating": "Updating…",
   "health.missing-tools": "Setup required",
   "health.source-down": "Source is down — waiting for an ani-cli fix",
+  "health.source-slow": "The source is slow — an episode may take a minute to start",
   "health.offline": "No internet connection",
   "health.recheck": "Check again",
   "health.openWizard": "Open setup",

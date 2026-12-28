@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { createHealthCheck, healthState, shouldDailyCheck } from '../../src/main/healthCheck.js'
 
-function setup({ missing = [], online = true, tests = [true], updates = [], version, store, now, isBusy, sleep, onWaitIdle } = {}) {
+function setup({ missing = [], online = true, tests = ['ok'], updates = [], version, store, now, isBusy, sleep, onWaitIdle } = {}) {
   const states = []
   const toolManager = {
     missing: () => missing,
@@ -10,7 +10,7 @@ function setup({ missing = [], online = true, tests = [true], updates = [], vers
     markUpdateCheck: vi.fn(),
   }
   if (version) toolManager.version = version
-  const aniCli = { selfTest: vi.fn(async () => tests.shift() ?? false) }
+  const aniCli = { selfTest: vi.fn(async () => tests.shift() ?? 'failed') }
   const opts = { toolManager, aniCli, isOnline: async () => online, onState: (s) => states.push(s.pending ? s.reason + '*' : s.reason) }
   if (store) opts.store = store
   if (now) opts.now = now
@@ -39,6 +39,7 @@ describe('healthState', () => {
     expect(healthState('missing-tools', { missing: ['mpv'] })).toEqual({ light: 'red', reason: 'missing-tools', missing: ['mpv'] })
     expect(healthState('source-down').light).toBe('red')
     expect(healthState('offline').light).toBe('red')
+    expect(healthState('source-slow').light).toBe('yellow')
   })
 })
 
@@ -58,19 +59,52 @@ describe('healthCheck', () => {
     expect(states).toEqual(['checking', 'ok'])
   })
   it('updates ani-cli/yt-dlp and retests when the self-test fails', async () => {
-    const { hc, states, toolManager } = setup({ tests: [false, true], updates: ['ani-cli'] })
+    const { hc, states, toolManager } = setup({ tests: ['failed', 'ok'], updates: ['ani-cli'] })
     expect((await hc.run()).reason).toBe('ok')
     expect(toolManager.updateAll).toHaveBeenCalledWith(['ani-cli', 'yt-dlp'])
     expect(states).toEqual(['checking', 'updating', 'ok'])
   })
   it('is source-down when there is no update or it does not help', async () => {
-    expect((await setup({ tests: [false], updates: [] }).hc.run()).reason).toBe('source-down')
-    expect((await setup({ tests: [false, false], updates: ['ani-cli'] }).hc.run()).reason).toBe('source-down')
+    expect((await setup({ tests: ['failed'], updates: [] }).hc.run()).reason).toBe('source-down')
+    expect((await setup({ tests: ['failed', 'failed'], updates: ['ani-cli'] }).hc.run()).reason).toBe('source-down')
   })
   it('is source-down when updating throws', async () => {
-    const s = setup({ tests: [false] })
+    const s = setup({ tests: ['failed'] })
     s.toolManager.updateAll.mockRejectedValue(new Error('rate limited'))
     expect((await s.hc.run()).reason).toBe('source-down')
+  })
+  it('treats a timed out self-test as a slow source: no update, record untouched', async () => {
+    const store = fakeStore(okRecord())
+    const s = setup({ tests: ['timeout'], updates: ['ani-cli'], version: ver(V), store, now: () => NOW })
+    expect(await s.hc.run()).toEqual({ light: 'yellow', reason: 'source-slow' })
+    expect(s.states).toEqual(['checking', 'source-slow'])
+    expect(s.toolManager.updateAll).not.toHaveBeenCalled()
+    expect(store.write).not.toHaveBeenCalled()
+    expect(store.clear).not.toHaveBeenCalled()
+  })
+  it('is source-slow, keeping the record, when the retest after an update times out', async () => {
+    const store = fakeStore(okRecord())
+    const s = setup({ tests: ['failed', 'timeout'], updates: ['ani-cli'], version: ver(V), store, now: () => NOW })
+    expect((await s.hc.run()).reason).toBe('source-slow')
+    expect(store.write).not.toHaveBeenCalled()
+    expect(store.clear).not.toHaveBeenCalled()
+  })
+  it('marks only the wait for running sessions as waiting', async () => {
+    let busy = true
+    const full = []
+    const toolManager = { missing: () => [], updateAll: vi.fn(async () => { full.push('updateAll'); return [] }) }
+    const hc = createHealthCheck({
+      toolManager, aniCli: { selfTest: async () => 'failed' }, isOnline: async () => true,
+      onState: (s) => full.push(s), isBusy: () => busy, sleep: async () => { busy = false },
+    })
+    await hc.run()
+    expect(full).toEqual([
+      healthState('checking'),
+      healthState('updating', { waiting: true }),
+      healthState('updating'),
+      'updateAll',
+      healthState('source-down'),
+    ])
   })
   it('shares one run between concurrent callers', async () => {
     const { hc, aniCli } = setup()
@@ -119,14 +153,14 @@ describe('healthCheck', () => {
     it('updates after a failed self-test and records versions read after the update', async () => {
       let v = '4.10'
       const store = fakeStore(okRecord())
-      const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW, tests: [false, true], updates: ['ani-cli'] })
+      const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW, tests: ['failed', 'ok'], updates: ['ani-cli'] })
       s.toolManager.updateAll.mockImplementation(async () => { v = '4.11'; return ['ani-cli'] })
       await s.hc.run({ optimistic: true })
       expect(s.states).toEqual(['ok*', 'updating', 'ok'])
       expect(store.write).toHaveBeenCalledWith({ okAt: new Date(NOW).toISOString(), tools: { bash: '5.2', 'ani-cli': '4.11' } })
     })
     it('source-down clears the record', async () => {
-      const { hc, store, states } = mk(okRecord(), { tests: [false], updates: [] })
+      const { hc, store, states } = mk(okRecord(), { tests: ['failed'], updates: [] })
       expect((await hc.run({ optimistic: true })).reason).toBe('source-down')
       expect(states).toEqual(['ok*', 'updating', 'source-down'])
       expect(store.clear).toHaveBeenCalledTimes(1)
@@ -135,7 +169,7 @@ describe('healthCheck', () => {
       let v = '4.10'
       const store = fakeStore()
       const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW })
-      s.aniCli.selfTest.mockImplementation(async () => { v = '4.11'; return true })
+      s.aniCli.selfTest.mockImplementation(async () => { v = '4.11'; return 'ok' })
       await s.hc.run()
       expect(store.write.mock.calls[0][0].tools['ani-cli']).toBe('4.10')
     })
@@ -144,13 +178,13 @@ describe('healthCheck', () => {
       const seen = []
       let hcRef
       const sleep = vi.fn(async (ms) => { calls.push('sleep' + ms); seen.push(hcRef.get().reason) })
-      const s = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], isBusy: () => calls.length < 3, sleep })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], isBusy: () => calls.length < 3, sleep })
       hcRef = s.hc
       s.toolManager.updateAll.mockImplementation(async () => { calls.push('updateAll'); return ['ani-cli'] })
       const states = s.states
       await s.hc.run({ optimistic: true })
       expect(calls).toEqual(['sleep5000', 'sleep5000', 'sleep5000', 'updateAll'])
-      expect(states).toEqual(['ok*', 'updating', 'ok'])
+      expect(states).toEqual(['ok*', 'updating', 'updating', 'ok'])
       expect(seen).toEqual(['updating', 'updating', 'updating'])
     })
     it('daily update waits while busy', async () => {
@@ -166,7 +200,7 @@ describe('healthCheck', () => {
       let busy = true
       let running = 0
       let max = 0
-      const s = mk(okRecord(), { tests: [false, true], isBusy: () => busy, sleep: async () => { busy = false } })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], isBusy: () => busy, sleep: async () => { busy = false } })
       s.toolManager.updateAll.mockImplementation(async () => {
         running++; max = Math.max(max, running)
         await new Promise((r) => setTimeout(r, 5))
@@ -188,7 +222,7 @@ describe('healthCheck', () => {
     it('retests when versions changed meanwhile even if own update returned nothing', async () => {
       let v = '4.10'
       const store = fakeStore(okRecord())
-      const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW, tests: [false, true], updates: [] })
+      const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW, tests: ['failed', 'ok'], updates: [] })
       s.toolManager.updateAll.mockImplementation(async () => { v = '4.11'; return [] })
       expect((await s.hc.run({ optimistic: true })).reason).toBe('ok')
       expect(store.write).toHaveBeenCalledWith({ okAt: new Date(NOW).toISOString(), tools: { bash: '5.2', 'ani-cli': '4.11' } })
@@ -205,10 +239,10 @@ describe('healthCheck', () => {
     it('onWaitIdle fires on every busy poll of check, never when idle or from dailyUpdate', async () => {
       let polls = 2
       const onWaitIdle = vi.fn()
-      const s = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], isBusy: () => polls-- > 0, sleep: async () => {}, onWaitIdle })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], isBusy: () => polls-- > 0, sleep: async () => {}, onWaitIdle })
       await s.hc.run({ optimistic: true })
       expect(onWaitIdle).toHaveBeenCalledTimes(2)
-      const idle = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], onWaitIdle })
+      const idle = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], onWaitIdle })
       await idle.hc.run({ optimistic: true })
       expect(onWaitIdle).toHaveBeenCalledTimes(2)
       let p2 = 2
@@ -220,7 +254,7 @@ describe('healthCheck', () => {
     it('onWaitIdle is called once per busy poll (3 polls -> 3 calls)', async () => {
       let sleeps = 0
       const onWaitIdle = vi.fn()
-      const s = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], isBusy: () => sleeps < 3, sleep: async () => { sleeps++ }, onWaitIdle })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], isBusy: () => sleeps < 3, sleep: async () => { sleeps++ }, onWaitIdle })
       await s.hc.run({ optimistic: true })
       expect(onWaitIdle).toHaveBeenCalledTimes(3)
     })
@@ -228,13 +262,13 @@ describe('healthCheck', () => {
       const seq = [false, true, true, false] // idle at the pre-lock check, then busy twice in the in-lock guard
       let i = 0
       const onWaitIdle = vi.fn()
-      const s = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], isBusy: () => seq[Math.min(i++, 3)], sleep: async () => {}, onWaitIdle })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], isBusy: () => seq[Math.min(i++, 3)], sleep: async () => {}, onWaitIdle })
       await s.hc.run({ optimistic: true })
       expect(onWaitIdle).toHaveBeenCalledTimes(2)
     })
     it('a throwing onWaitIdle does not change the outcome', async () => {
       let polls = 1
-      const s = mk(okRecord(), { tests: [false, true], updates: ['ani-cli'], isBusy: () => polls-- > 0, sleep: async () => {}, onWaitIdle: () => { throw new Error('x') } })
+      const s = mk(okRecord(), { tests: ['failed', 'ok'], updates: ['ani-cli'], isBusy: () => polls-- > 0, sleep: async () => {}, onWaitIdle: () => { throw new Error('x') } })
       expect((await s.hc.run({ optimistic: true })).reason).toBe('ok')
     })
     it('a no-wait update does not queue behind a waiting dailyUpdate', async () => {
@@ -249,7 +283,7 @@ describe('healthCheck', () => {
       const w = mk(null)
       w.store.write.mockImplementation(() => { throw new Error('disk') })
       expect((await w.hc.run()).reason).toBe('ok')
-      const c = mk(null, { tests: [false] })
+      const c = mk(null, { tests: ['failed'] })
       c.store.clear.mockImplementation(() => { throw new Error('disk') })
       expect((await c.hc.run()).reason).toBe('source-down')
       const r = mk(null)
