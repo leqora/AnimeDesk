@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { readJson, writeJsonAtomic } from './jsonStore.js'
-import { STATUSES, normalizeTitle } from '../shared/domain.js'
+import { STATUSES, findByTitle, normalizeTitle } from '../shared/domain.js'
 
 export const MAX_PINNED = 5
 
@@ -36,6 +36,9 @@ function validatePatch(patch) {
   if ('watchedEpisodes' in out) out.watchedEpisodes = uniqSorted(out.watchedEpisodes)
   return out
 }
+
+// Import and undo keep this narrower key, so neither ever drops a second typographic variant of a series.
+const strictKey = (t) => normalizeTitle(t).toLowerCase()
 
 const isIso = (v) => typeof v === 'string' && v !== '' && Number.isFinite(Date.parse(v))
 const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -99,12 +102,12 @@ export function sanitizeLibrary(raw, { now }) {
       skipped++
       continue
     }
-    const titleKey = normalizeTitle(entry.aniCliTitle ?? entry.title).toLowerCase()
-    if (seenTitles.has(titleKey)) {
+    const name = strictKey(entry.aniCliTitle ?? entry.title)
+    if (seenTitles.has(name)) {
       skipped++
       continue
     }
-    seenTitles.add(titleKey)
+    seenTitles.add(name)
     if (entry.aniListConfirmed && entry.aniListId !== null) {
       if (confirmedIds.has(entry.aniListId)) entry.aniListConfirmed = false
       else confirmedIds.add(entry.aniListId)
@@ -124,12 +127,7 @@ export function createLibrary(file, { now = () => new Date().toISOString(), uuid
   let db = loaded.data
   const save = () => writeJsonAtomic(file, db)
   const copy = (e) => (e ? { ...structuredClone(e), aniListConfirmed: e.aniListConfirmed === true } : null)
-  const key = (t) => normalizeTitle(t).toLowerCase()
-
-  function findRaw(title) {
-    const k = key(title)
-    return Object.values(db.anime).find((e) => key(e.aniCliTitle ?? e.title) === k) ?? null
-  }
+  const findRaw = (title) => findByTitle(Object.values(db.anime), title)
 
   function mustGet(id) {
     const e = db.anime[id]
@@ -185,7 +183,8 @@ export function createLibrary(file, { now = () => new Date().toISOString(), uuid
 
   // Put a previously removed entry back as-is (same id and fields); used by the undo flow.
   function restore(entry) {
-    if (db.anime[entry.id] || findRaw(entry.aniCliTitle ?? entry.title)) throw new Error('conflict')
+    const name = strictKey(entry.aniCliTitle ?? entry.title)
+    if (db.anime[entry.id] || Object.values(db.anime).some((x) => strictKey(x.aniCliTitle ?? x.title) === name)) throw new Error('conflict')
     const e = structuredClone(entry)
     // Another entry may have confirmed the same media id while this one was removed.
     if (e.aniListConfirmed === true && Object.values(db.anime).some((x) => x.aniListConfirmed === true && x.aniListId === e.aniListId)) {

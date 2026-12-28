@@ -484,3 +484,16 @@ describe('downloads waiting and timed retries', () => {
     expect(w.queueItems()).toEqual([])
   })
 })
+
+describe('typographic title variants', () => {
+  it('neither downloads nor queues the other variant again, and keeps stored titles', async () => {
+    const dir = path.join(base, 'out')
+    dl.enqueue({ title: 'Journey’s End', aniCliTitle: 'Journey’s End', episodes: [1], dir })
+    expect(dl.enqueue({ title: "Journey's End", aniCliTitle: "Journey's End", episodes: [1], dir })).toHaveLength(1)
+    expect(dl.queueItems()[0].aniCliTitle).toBe('Journey’s End')
+    sessions[0].finish()
+    await flush()
+    expect(dl.enqueue({ title: "Journey's End", aniCliTitle: "Journey's End", episodes: [1], dir }).map((i) => i.status)).toEqual(['done'])
+    expect(dl.listDownloaded().map((e) => e.title)).toEqual(['Journey’s End'])
+  })
+})

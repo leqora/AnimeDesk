@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { normalizeTitle, animeLineTitle, STATUSES, TOOL_IDS, nextEpisode } from '../../src/shared/domain.js'
+import { titleKey, findByTitle, normalizeTitle, animeLineTitle, STATUSES, TOOL_IDS, nextEpisode } from '../../src/shared/domain.js'
 
 describe('domain', () => {
   it('strips the "(N episodes)" suffix', () => {
@@ -51,5 +51,39 @@ describe('nextEpisode', () => {
     expect(nextEpisode(e([3], 3))).toBe(1)
     expect(nextEpisode(e([2, 3], 3))).toBe(1)
     expect(nextEpisode(e([1, 3], 3))).toBe(2)
+  })
+})
+
+describe('titleKey', () => {
+  it('folds typographic variants, whitespace, case and the episode count', () => {
+    expect(titleKey('Journey’s')).toBe(titleKey("Journey's"))
+    expect(titleKey('a ‘b’ ʼc `d')).toBe("a 'b' 'c 'd")
+    expect(titleKey('“A”')).toBe(titleKey('"A"'))
+    expect(titleKey('A – B')).toBe(titleKey('A - B'))
+    expect(titleKey('A — B')).toBe(titleKey('A - B'))
+    expect(titleKey('A \u00a0\t B')).toBe(titleKey('A B'))
+    expect(titleKey('ONE PIECE (1000 episodes)')).toBe(titleKey('One Piece'))
+    expect(titleKey(null)).toBe('')
+  })
+  it('keeps different series different', () => {
+    for (const [a, b] of [['X', 'X Season 2'], ['X 2', 'X'], ['Pokemon', 'Pokémon'], ['X!', 'X']]) {
+      expect(titleKey(a)).not.toBe(titleKey(b))
+    }
+  })
+})
+
+describe('findByTitle', () => {
+  const e = (id, title, lastWatchedAt = null, aniCliTitle = null) => ({ id, title, aniCliTitle, lastWatchedAt })
+  it('prefers the exact old key, then the later watched entry', () => {
+    const list = [e('a', "Journey's", '2026-01-01T00:00:00Z'), e('b', 'Journey’s', '2026-02-01T00:00:00Z')]
+    expect(findByTitle(list, "journey's").id).toBe('a')
+    expect(findByTitle(list, 'Journey’s').id).toBe('b')
+    const dashes = [e('a', 'A – B', '2026-01-01T00:00:00Z'), e('b', 'A — B', '2026-02-01T00:00:00Z'), e('c', 'A –  B')]
+    expect(findByTitle(dashes, 'A - B').id).toBe('b')
+  })
+  it('matches the ani-cli title before the user title', () => {
+    expect(findByTitle([e('a', 'Mine', null, 'Journey’s')], "Journey's").id).toBe('a')
+    expect(findByTitle([e('a', 'Mine', null, 'Journey’s')], 'Mine')).toBeNull()
+    expect(findByTitle([], 'x')).toBeNull()
   })
 })

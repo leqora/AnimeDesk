@@ -2,7 +2,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { toMsysPath } from './paths.js'
 import { run } from './run.js'
-import { animeLineTitle } from '../shared/domain.js'
+import { animeLineTitle, titleKey } from '../shared/domain.js'
 
 export function stripAnsi(s) {
   return String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '')
@@ -35,7 +35,12 @@ export function autoAnswer(prompt, lines, { anime = null, episode = null } = {})
   const kind = menuKind(prompt)
   if (kind === 'anime' && anime) {
     const want = anime.trim().toLowerCase()
-    return lines.find((l) => animeLineTitle(l).toLowerCase() === want) ?? null
+    const exact = lines.find((l) => animeLineTitle(l).toLowerCase() === want)
+    if (exact !== undefined) return exact
+    // a typographic variant is good enough only when it is the only one
+    const key = titleKey(anime)
+    const close = lines.filter((l) => titleKey(animeLineTitle(l)) === key)
+    return close.length === 1 ? close[0] : null
   }
   if (kind === 'episode' && episode != null) {
     return lines.find((l) => l.trim() === String(episode)) ?? null

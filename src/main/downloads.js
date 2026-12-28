@@ -3,6 +3,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { readJson, writeJsonAtomic } from './jsonStore.js'
 import { safeDirName } from './paths.js'
+import { titleKey } from '../shared/domain.js'
 import { autoAnswer, menuKind } from './aniCliBridge.js'
 import { RETRYABLE_ERRORS, retryDelayMs, shouldGiveUp } from '../shared/autoDownload.js'
 
@@ -167,12 +168,16 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     if (next) start(next)
   }
 
-  const isDownloaded = (title, episode) => db.items.some((e) => e.title === title && e.episode === episode && fs.existsSync(e.path))
+  const isDownloaded = (title, episode) => {
+    const key = titleKey(title)
+    return db.items.some((e) => e.episode === episode && titleKey(e.title) === key && fs.existsSync(e.path))
+  }
 
   function enqueue({ title, aniCliTitle, episodes, dir, auto = false }) {
     for (const ep of episodes) {
       const episode = String(ep)
-      const existing = queue.find((i) => i.aniCliTitle === aniCliTitle && i.episode === episode && !['done', 'cancelled'].includes(i.status))
+      const key = titleKey(aniCliTitle)
+      const existing = queue.find((i) => i.episode === episode && titleKey(i.aniCliTitle) === key && !['done', 'cancelled'].includes(i.status))
       if (existing) {
         // asking again for a stopped episode means "try again", never a second copy; an episode the
         // user paused stays paused when only the auto-downloader asks

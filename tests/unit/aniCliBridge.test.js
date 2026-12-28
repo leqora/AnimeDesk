@@ -150,3 +150,16 @@ describe('activeSessions', () => {
     expect(bridge.activeSessions()).toBe(0)
   })
 })
+
+describe('autoAnswer with typographic titles', () => {
+  const ask = (lines, anime) => autoAnswer('Select anime: ', lines, { anime })
+  it('finds the typographic line for a straight title', () => {
+    expect(ask(['1 Other', '2 Journey’s End'], "Journey's End")).toBe('2 Journey’s End')
+  })
+  it('lets an exact match win over a folded one', () => {
+    expect(ask(['1 Journey’s End', "2 JOURNEY'S END"], "Journey's End")).toBe("2 JOURNEY'S END")
+  })
+  it('does not guess between two folded matches', () => {
+    expect(ask(['1 A – B', '2 A — B'], 'A - B')).toBeNull()
+  })
+})

@@ -22,7 +22,7 @@ import { loadPlayer } from './player/loadPlayer.js'
 import { PlayerReconnecting } from './components/PlayerReconnecting.jsx'
 import { ErrorBoundary } from './components/ErrorBoundary.jsx'
 import { nextEpisodeNumber } from '../shared/player.js'
-import { normalizeTitle } from '../shared/domain.js'
+import { findByTitle } from '../shared/domain.js'
 import { returnTarget } from './nav/returnTarget.js'
 import { createSound } from './sound.js'
 import { useNavigation, RouteStateContext } from './nav/useNavigation.js'
@@ -531,8 +531,7 @@ export default function App({ api, sound: injectedSound }) {
     const mode = settingsRef.current?.returnAfterEpisode ?? 'origin'
     let libraryEntryId = null
     if (mode === 'episodes') {
-      const key = normalizeTitle(String(title ?? '')).toLowerCase()
-      try { libraryEntryId = ((await api.library.list()) ?? []).find((e) => normalizeTitle(e.aniCliTitle ?? e.title).toLowerCase() === key)?.id ?? null } catch (err) { console.warn('return to episodes: library read failed', err?.message) }
+      try { libraryEntryId = findByTitle((await api.library.list()) ?? [], title)?.id ?? null } catch (err) { console.warn('return to episodes: library read failed', err?.message) }
     }
     const target = returnTarget({ origin, behind: nav.behind, mode, libraryEntryId })
     if (target.kind === 'back') { nav.back(); if (target.tab) nav.setRouteState('tab', target.tab) }

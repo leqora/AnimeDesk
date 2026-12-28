@@ -322,3 +322,42 @@ describe('sanitizeEntry titles', () => {
     expect(() => sanitizeEntry({ ...base, title: `${c(1)}${c(10)}` }, { now })).toThrow()
   })
 })
+
+describe('typographic title variants', () => {
+  const straight = "Journey's End"
+  const curly = 'Journey’s End'
+  const two = () => sanitizeLibrary({ anime: {
+    a: { id: 'a', title: straight, status: 'watching', lastWatchedAt: '2026-01-01T00:00:00Z' },
+    b: { id: 'b', title: curly, status: 'watching', lastWatchedAt: '2026-02-01T00:00:00Z' },
+  } }, { now: () => '2026-10-01T00:00:00Z' })
+  it('recordWatched with the other variant updates the existing entry', () => {
+    const e = lib.add({ title: curly, aniCliTitle: curly })
+    const r = lib.recordWatched({ aniCliTitle: straight, episode: 1 })
+    expect(r.id).toBe(e.id)
+    expect(r.aniCliTitle).toBe(curly)
+    expect(lib.list()).toHaveLength(1)
+  })
+  it('keeps both existing variants through sanitizing and loading', () => {
+    const r = two()
+    expect(r.accepted).toBe(2)
+    expect(r.skipped).toBe(0)
+    lib.replaceAll(r.db)
+    expect(createLibrary(file).list().map((x) => x.title).sort()).toEqual([straight, curly].sort())
+  })
+  it('picks the exact old key first, then the later watched entry', () => {
+    lib.replaceAll(two().db)
+    expect(lib.recordWatched({ aniCliTitle: straight, episode: 1 }).id).toBe('a')
+    lib.replaceAll(two().db)
+    expect(lib.recordWatched({ aniCliTitle: curly, episode: 1 }).id).toBe('b')
+    lib.replaceAll(two().db)
+    expect(lib.findByAniCliTitle("Journey‘s End").id).toBe('b')
+    expect(lib.list()).toHaveLength(2)
+  })
+  it('restores a removed entry while the other variant exists', () => {
+    lib.replaceAll(two().db)
+    const gone = lib.get('a')
+    lib.remove('a')
+    expect(lib.restore(gone).title).toBe(straight)
+    expect(lib.list()).toHaveLength(2)
+  })
+})

@@ -7,7 +7,7 @@ import { useSeriesEpisodes } from '../episodes/useSeriesEpisodes.js'
 import { useEpisodeProgress } from '../episodes/useEpisodeProgress.js'
 import { EpisodePicker } from '../components/EpisodePicker.jsx'
 import { Icon } from '../components/Icon.jsx'
-import { animeLineTitle, normalizeTitle } from '../../shared/domain.js'
+import { animeLineTitle, findByTitle, titleKey } from '../../shared/domain.js'
 
 const byNumber = (a, b) => Number(a) - Number(b)
 
@@ -32,7 +32,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
   // The last episode list of a series, kept so "Back" can show it (read-only) while the reopened live menu loads.
   const [cachedList, setCachedList] = useState(null) // { anime, lines }
   const [reopening, setReopening] = useState(false)
-  const cachedView = reopening && phase === 'busy' && cachedList && anime != null && normalizeTitle(cachedList.anime).toLowerCase() === normalizeTitle(anime).toLowerCase() ? cachedList : null
+  const cachedView = reopening && phase === 'busy' && cachedList && anime != null && titleKey(cachedList.anime) === titleKey(anime) ? cachedList : null
   const episodeMenu = liveMenu ?? cachedView?.lines ?? null
   useEffect(() => { if (liveMenu && anime) setCachedList({ anime, lines: liveMenu }) }, [menu?.requestId, anime, phase])
   const { series, update: updateSpoilers, thumb } = useSeriesEpisodes({ title: episodeMenu ? anime : null, list: episodeMenu })
@@ -145,8 +145,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
     setPrefsLoaded(false)
     api.seriesPrefs.get(anime).then((p) => { if (!stale) { setPrefs(p); setPrefsLoaded(true) } }).catch((e) => { console.error('seriesPrefs.get failed', e); if (!stale) setPrefsLoaded(true) })
     api.library.list().then((list) => {
-      const key = normalizeTitle(anime).toLowerCase()
-      const e = list.find((x) => normalizeTitle(x.aniCliTitle ?? x.title).toLowerCase() === key)
+      const e = findByTitle(list, anime)
       setWatched(e?.watchedEpisodes ?? [])
     })
     return () => { stale = true }
@@ -331,8 +330,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
 
   const addToWatchlist = async () => {
     const list = await api.library.list()
-    const key = normalizeTitle(anime).toLowerCase()
-    if (list.some((x) => normalizeTitle(x.aniCliTitle ?? x.title).toLowerCase() === key)) {
+    if (findByTitle(list, anime)) {
       setNotice(t('search.alreadyInList'))
       return
     }
@@ -398,7 +396,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
           </div>
           <div className={cachedView ? 'page search-cached' : 'page'} inert={Boolean(cachedView)} aria-busy={cachedView ? 'true' : undefined}>
           <h3 ref={pickerHeading} tabIndex={-1}>{anime ?? (titleMissing ? t('search.titleUnknown', { query: live.current.lastParams?.query ?? '' }) : t('search.titlePending'))} — {t('search.selectEpisode')}</h3>
-          <EpisodePicker episodes={episodeMenu} selected={selected} watched={watched} onToggle={toggle} prefs={prefs} prefsLoading={anime != null && !prefsLoaded} onPrefs={anime ? changePrefs : null} groupKey={anime ? normalizeTitle(anime).toLowerCase() : null}
+          <EpisodePicker episodes={episodeMenu} selected={selected} watched={watched} onToggle={toggle} prefs={prefs} prefsLoading={anime != null && !prefsLoaded} onPrefs={anime ? changePrefs : null} groupKey={anime ? titleKey(anime) : null}
             series={series} poster={posterInfo?.poster ?? null} onReveal={(ep) => updateSpoilers({ episode: ep })} loadThumb={thumb} progress={progress}
             hideMarked={Boolean(prefs.hideFiller)} onHideMarked={anime ? (v) => changePrefs({ hideFiller: v }) : null}>
             <button type="button" className="primary" disabled={!ready || !!cachedView || selected.length === 0} onClick={watchSelected}>{t('search.watch')}</button>

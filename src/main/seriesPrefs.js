@@ -1,9 +1,8 @@
 import { readJson, writeJsonAtomic } from './jsonStore.js'
-import { normalizeTitle } from '../shared/domain.js'
+import { titleKey } from '../shared/domain.js'
 import { clampOffset } from '../shared/subtitles.js'
 import { QUALITIES, MODES } from './settings.js'
 
-const key = (title) => normalizeTitle(String(title ?? '')).toLowerCase()
 const readOffsets = (raw) => {
   const o = raw !== null && typeof raw === 'object' ? raw : {}
   return { sub: clampOffset(o.sub), dub: clampOffset(o.dub) }
@@ -41,19 +40,55 @@ function buildStored(prefs, spoilers, auto, aniListSync) {
   return stored
 }
 
+// Validates one stored or imported record.
+function sanitizeRecord(rec) {
+  return buildStored(
+    { quality: QUALITIES.includes(rec.quality) ? rec.quality : null, mode: MODES.includes(rec.mode) ? rec.mode : null, subOffset: readOffsets(rec.subOffset), hideFiller: rec.hideFiller === true },
+    { reveal: readReveal(rec.reveal), metaOff: rec.metaOff === true },
+    readAuto(rec.autoDownload),
+    rec.aniListSync,
+  )
+}
+
+// Two records of one series: `first` wins per field and `second` fills the gaps. Reveals are united, the
+// auto-download boundary is the higher one, and switches that were turned on or off stay that way.
+function mergeRecords(first, second) {
+  const a = sanitizeRecord(first)
+  const b = sanitizeRecord(second)
+  let autoDownload = a.autoDownload ?? b.autoDownload
+  if (a.autoDownload && b.autoDownload) {
+    // `next` and `pending` describe one schedule, so they are taken together
+    const { next, pending } = a.autoDownload.next || a.autoDownload.pending ? a.autoDownload : b.autoDownload
+    autoDownload = { after: Math.max(a.autoDownload.after, b.autoDownload.after), next, pending }
+  }
+  return sanitizeRecord({
+    ...b,
+    ...a,
+    subOffset: { ...b.subOffset, ...a.subOffset },
+    reveal: { all: a.reveal?.all === true || b.reveal?.all === true, episodes: [...(a.reveal?.episodes ?? []), ...(b.reveal?.episodes ?? [])] },
+    autoDownload,
+  })
+}
+
+// Moves records under the current title key (load and import). The one already under that key comes first.
+export function migrateSeriesPrefs(series) {
+  const out = {}
+  const moved = ([name]) => titleKey(name) !== name
+  for (const [name, rec] of Object.entries(series).sort((a, b) => moved(a) - moved(b))) {
+    const k = titleKey(name) || name
+    if (!Object.hasOwn(out, k) || out[k] === null || typeof out[k] !== 'object') out[k] = rec
+    else if (rec !== null && typeof rec === 'object') out[k] = mergeRecords(out[k], rec)
+  }
+  return out
+}
+
 // Validates imported series prefs into exactly what `persist` writes; empty records and empty keys are dropped.
 export function sanitizeSeriesPrefs(raw) {
   const series = {}
   const src = raw !== null && typeof raw === 'object' && raw.series !== null && typeof raw.series === 'object' && !Array.isArray(raw.series) ? raw.series : {}
-  for (const [name, rec] of Object.entries(src)) {
-    const k = key(name)
-    if (!k || k in series || rec === null || typeof rec !== 'object') continue
-    const stored = buildStored(
-      { quality: QUALITIES.includes(rec.quality) ? rec.quality : null, mode: MODES.includes(rec.mode) ? rec.mode : null, subOffset: readOffsets(rec.subOffset), hideFiller: rec.hideFiller === true },
-      { reveal: readReveal(rec.reveal), metaOff: rec.metaOff === true },
-      readAuto(rec.autoDownload),
-      rec.aniListSync,
-    )
+  for (const [k, rec] of Object.entries(migrateSeriesPrefs(src))) {
+    if (!titleKey(k) || rec === null || typeof rec !== 'object') continue
+    const stored = sanitizeRecord(rec)
     if (Object.keys(stored).length) series[k] = stored
   }
   return { version: 1, series }
@@ -63,10 +98,10 @@ export function sanitizeSeriesPrefs(raw) {
 // (also for series not in the watchlist).
 export function createSeriesPrefs(file) {
   const loaded = readJson(file, { version: 1, series: {} }).data
-  let db = loaded && typeof loaded.series === 'object' && loaded.series !== null ? loaded : { version: 1, series: {} }
+  let db = loaded && typeof loaded.series === 'object' && loaded.series !== null ? { ...loaded, series: migrateSeriesPrefs(loaded.series) } : { version: 1, series: {} }
 
   function get(title) {
-    const raw = db.series[key(title)] ?? {}
+    const raw = db.series[titleKey(title)] ?? {}
     return {
       quality: QUALITIES.includes(raw.quality) ? raw.quality : null,
       mode: MODES.includes(raw.mode) ? raw.mode : null,
@@ -78,11 +113,11 @@ export function createSeriesPrefs(file) {
 
   // The auto-download boundary: episodes up to `after` are never fetched automatically.
   function getAutoDownload(title) {
-    return readAuto((db.series[key(title)] ?? {}).autoDownload)
+    return readAuto((db.series[titleKey(title)] ?? {}).autoDownload)
   }
 
   function getSpoilers(title) {
-    const raw = db.series[key(title)] ?? {}
+    const raw = db.series[titleKey(title)] ?? {}
     return { reveal: readReveal(raw.reveal), metaOff: raw.metaOff === true }
   }
 
@@ -95,7 +130,7 @@ export function createSeriesPrefs(file) {
   }
 
   function set(title, patch = {}) {
-    const k = key(title)
+    const k = titleKey(title)
     if (!k) return get(title)
     const next = get(title)
     if ('quality' in patch && (patch.quality === null || QUALITIES.includes(patch.quality))) next.quality = patch.quality
@@ -116,7 +151,7 @@ export function createSeriesPrefs(file) {
   // value: { after: integer >= 0, next?, pending? } (stored exactly, malformed next/pending dropped) to switch it
   // on or update it, null to switch it off; anything else changes nothing.
   function setAutoDownload(title, value) {
-    const k = key(title)
+    const k = titleKey(title)
     if (!k) return null
     if (value === null) persist(k, get(title), getSpoilers(title), null, getAniListSync(title))
     else if (typeof value === 'object' && isAfter(value.after)) persist(k, get(title), getSpoilers(title), readAuto(value), getAniListSync(title))
@@ -125,18 +160,18 @@ export function createSeriesPrefs(file) {
 
   // Whether progress is sent to AniList for this series (default true; only `false` is stored).
   function getAniListSync(title) {
-    return (db.series[key(title)] ?? {}).aniListSync !== false
+    return (db.series[titleKey(title)] ?? {}).aniListSync !== false
   }
 
   function setAniListSync(title, enabled) {
-    const k = key(title)
+    const k = titleKey(title)
     if (!k || typeof enabled !== 'boolean') return getAniListSync(title)
     persist(k, get(title), getSpoilers(title), getAutoDownload(title), enabled)
     return getAniListSync(title)
   }
 
   function setSpoilers(title, action = {}) {
-    const k = key(title)
+    const k = titleKey(title)
     if (!k || action === null || typeof action !== 'object') return getSpoilers(title)
     const next = getSpoilers(title)
     let changed = false

@@ -169,3 +169,34 @@ describe('positions with a #-prefixed title', () => {
     expect(Object.keys(r.items).sort()).toEqual(['a#1', 'a#12.5'])
   })
 })
+
+describe('positions stored under typographic title keys', () => {
+  const v = (position, at) => ({ position, duration: 1400, at })
+  const old = { version: 1, items: { 'journey’s end#1': v(100, 5), 'a –  b#2': v(200, 5) } }
+  it('are readable after load, without rewriting until the next save', () => {
+    fs.writeFileSync(file, JSON.stringify(old))
+    const before = fs.readFileSync(file, 'utf8')
+    const p = createPositions(file)
+    expect(p.get("Journey's End", 1)).toEqual({ position: 100, duration: 1400 })
+    expect(p.forSeries('A - B')).toEqual({ 2: { position: 200, duration: 1400 } })
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+  })
+  it('are translated on import', () => {
+    expect(Object.keys(sanitizePositions(old).items).sort()).toEqual(['a - b#2', "journey's end#1"])
+  })
+  it('keep the later record on a collision, in either order, for load and import', () => {
+    for (const items of [
+      { "x's#1": v(100, 5), 'x’s#1': v(200, 9) },
+      { 'x’s#1': v(200, 9), "x's#1": v(100, 5) },
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ version: 1, items }))
+      expect(createPositions(file).get("X's", 1).position).toBe(200)
+      expect(sanitizePositions({ items }).items).toEqual({ "x's#1": v(200, 9) })
+    }
+  })
+  it('does not let an unusable record replace a usable one', () => {
+    const items = { "x's#1": v(100, 5), 'x’s#1': { position: 'x', duration: 0, at: 9 } }
+    fs.writeFileSync(file, JSON.stringify({ version: 1, items }))
+    expect(createPositions(file).get("X's", 1).position).toBe(100)
+  })
+})
