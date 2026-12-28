@@ -12,7 +12,7 @@ import { AniListMatch } from '../components/AniListMatch.jsx'
 import { RecommendationCard } from '../components/RecommendationCard.jsx'
 import { useSeriesEpisodes } from '../episodes/useSeriesEpisodes.js'
 import { useEpisodeProgressState } from '../episodes/useEpisodeProgress.js'
-import { nextEpisode, normalizeTitle } from '../../shared/domain.js'
+import { nextEpisode, titleKey } from '../../shared/domain.js'
 import { useNow } from '../useNow.js'
 import { isSeriesComplete } from '../components/MediaCard.jsx'
 import { newEpisodeCount } from '../../shared/airing.js'
@@ -247,7 +247,7 @@ export function AnimeDetail({ entry, ready, onBack, onRemoved, onChanged, onCont
             onHideMarked={changeHideFiller}
             prefs={changePrefs ? prefs : null}
             prefsLoading={!prefsLoaded}
-            groupKey={animeKey ? normalizeTitle(animeKey).toLowerCase() : null}
+            groupKey={animeKey ? titleKey(animeKey) : null}
             onPrefs={changePrefs}
             onPlay={(ep) => onContinue({ query: animeKey, anime: animeKey, episode: String(ep) })}
             nextEp={finished ? null : String(nextEp)}

@@ -42,3 +42,23 @@ describe('episodeLists', () => {
     expect(createEpisodeLists(file).get('Show', 'sub')).toBeNull()
   })
 })
+
+describe('episode lists stored under typographic title keys', () => {
+  const e = (episodes, at) => ({ episodes, at })
+  it('are readable after load without rewriting the file', () => {
+    fs.writeFileSync(file, JSON.stringify({ version: 1, series: { 'journey’s end': { sub: e(['1'], '2026-01-01') } } }))
+    const before = fs.readFileSync(file, 'utf8')
+    expect(createEpisodeLists(file).get("Journey's End", 'sub')).toEqual(['1'])
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+  })
+  it('keep the later list per mode on a collision, in either order', () => {
+    const straight = ["x's", { sub: e(['1'], '2026-01-01'), dub: e(['1', '2'], '2026-03-01') }]
+    const curly = ['x’s', { sub: e(['1', '2', '3'], '2026-02-01'), dub: e(['9'], '2026-01-01') }]
+    for (const order of [[straight, curly], [curly, straight]]) {
+      fs.writeFileSync(file, JSON.stringify({ version: 1, series: Object.fromEntries(order) }))
+      const l = createEpisodeLists(file)
+      expect(l.get("X's", 'sub')).toEqual(['1', '2', '3'])
+      expect(l.get("X's", 'dub')).toEqual(['1', '2'])
+    }
+  })
+})
