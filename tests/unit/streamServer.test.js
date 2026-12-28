@@ -89,7 +89,15 @@ describe('streamServer', () => {
     expect(sub.headers.get('content-type')).toBe('text/vtt; charset=utf-8')
     expect(await sub.text()).toBe('WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nHi\n')
   })
-  it('answers 415 for subtitle formats the player cannot show, also to HEAD', async () => {
+  it('converts ASS subtitles from the source to VTT', async () => {
+    routes['/subs/talk.ass'] = (req, res) => res.writeHead(200).end('[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hi, there\n')
+    const reg = streams.register({ url: `${upBase}/p/index.m3u8`, referrer: 'https://ref.example/', subUrl: `${upBase}/subs/talk.ass` })
+    const sub = await fetch(reg.subtitleUrl)
+    expect(sub.status).toBe(200)
+    expect(sub.headers.get('content-type')).toBe('text/vtt; charset=utf-8')
+    expect(await sub.text()).toBe('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHi, there\n')
+  })
+  it('answers 415 for subtitles with nothing to show, also to HEAD', async () => {
     routes['/subs/a.ass'] = (req, res) => res.writeHead(200).end('[Script Info]\nTitle: x\n')
     const reg = streams.register({ url: `${upBase}/p/index.m3u8`, referrer: 'https://ref.example/', subUrl: `${upBase}/subs/a.ass` })
     const get = await fetch(reg.subtitleUrl)
@@ -221,7 +229,17 @@ describe('streamServer', () => {
     fs.writeFileSync(path.join(dir, 'E 1.vtt'), 'WEBVTT\n\n00:01.000 --> 00:02.000\nvtt\n')
     expect(await (await fetch(streams.registerFile(video).subtitleUrl)).text()).toContain('\nvtt\n')
   })
-  it('answers 415 for a local .srt that is really ASS', async () => {
+  it('finds a local .ass and .en.ass next to the video', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'animedesk-ass-'))
+    const video = path.join(dir, 'S 1.mp4')
+    fs.writeFileSync(video, 'x')
+    const ass = (text) => `[Script Info]\n[Events]\nFormat: Start, End, Text\nDialogue: 0:00:01.00,0:00:02.00,${text}\n`
+    fs.writeFileSync(path.join(dir, 'S 1.en.ass'), ass('en-ass'))
+    expect(await (await fetch(streams.registerFile(video).subtitleUrl)).text()).toContain('en-ass')
+    fs.writeFileSync(path.join(dir, 'S 1.ass'), ass('own-ass'))
+    expect(await (await fetch(streams.registerFile(video).subtitleUrl)).text()).toContain('own-ass')
+  })
+  it('answers 415 for a local .srt that is really an empty ASS', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'animedesk-srt-'))
     const video = path.join(dir, 'A 1.mp4')
     fs.writeFileSync(video, 'x')

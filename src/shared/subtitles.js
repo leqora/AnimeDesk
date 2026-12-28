@@ -34,10 +34,85 @@ export function srtToVtt(text) {
   return out.join('\n')
 }
 
+const ASS_TIME = /^(\d+):(\d{1,2}):(\d{1,2})(?:\.(\d{1,3}))?$/
+
+function assTime(value) {
+  const m = ASS_TIME.exec(value.trim())
+  return m ? ((+m[1] * 60 + +m[2]) * 60 + +m[3]) * 1000 + +(m[4] ?? '').padEnd(3, '0') : null
+}
+
+const two = (n) => String(n).padStart(2, '0')
+const vttTime = (ms) => `${two(Math.floor(ms / 3600000))}:${two(Math.floor(ms / 60000) % 60)}:${two(Math.floor(ms / 1000) % 60)}.${String(ms % 1000).padStart(3, '0')}`
+
+// The Dialogue lines of [Events], each as an object keyed by the lower-cased names of its Format line.
+function assEvents(text) {
+  const events = []
+  let inEvents = false
+  let fields = null
+  for (const raw of clean(text).split('\n')) {
+    const line = raw.trim()
+    if (line.startsWith('[')) inEvents = /^\[Events\]$/i.test(line)
+    else if (inEvents && /^Format:/i.test(line)) fields = line.slice(7).split(',').map((f) => f.trim().toLowerCase())
+    else if (inEvents && fields && /^Dialogue:/i.test(line)) {
+      // Text is the last field, so every comma after the other fields belongs to it
+      const parts = line.slice(9).split(',')
+      if (parts.length < fields.length) continue
+      events.push(Object.fromEntries(fields.map((f, i) => [f, i < fields.length - 1 ? parts[i] : parts.slice(i).join(',')])))
+    }
+  }
+  return events
+}
+
+function assCue({ start, end, text = '' }) {
+  const from = assTime(start ?? '')
+  const to = assTime(end ?? '')
+  if (from == null || to == null || to <= from) return null
+  const tags = (text.match(/\{[^}]*\}/g) ?? []).join('')
+  if (/\\p0*[1-9]/.test(tags) || /\\(?:k[fo]?|K)\d/.test(tags)) return null // drawing or karaoke
+  const body = text.replace(/\{[^}]*\}/g, '').replace(/\\h/g, ' ').split(/\\[Nn]/)
+    .map((l) => l.trim()).filter(Boolean).join('\n') // an empty line would end the VTT cue
+    .replace(/-->/g, '->').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  if (!body) return null
+  return { from, to, body, top: /\\an[789]/.test(tags), placed: /\\(?:pos|move)\s*\(/.test(tags) }
+}
+
+// Positioned lines are usually signs: they give way whenever ordinary dialogue is on screen at the same time.
+function withoutCoveredSigns(cues) {
+  const plain = cues.filter((c) => !c.placed).sort((a, b) => a.from - b.from)
+  const reach = [] // latest end among plain[0..i]
+  for (const c of plain) reach.push(Math.max(c.to, reach.at(-1) ?? 0))
+  const covered = (cue) => {
+    let lo = 0
+    let hi = plain.length // how many plain cues start before this one ends
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (plain[mid].from < cue.to) lo = mid + 1
+      else hi = mid
+    }
+    return lo > 0 && reach[lo - 1] > cue.from
+  }
+  return cues.filter((c) => !c.placed || !covered(c))
+}
+
+// ASS as plain timed text: styles, colours and positions are dropped, only "top" is kept.
+export function assToVtt(text) {
+  const seen = new Set()
+  const cues = withoutCoveredSigns(assEvents(text).map(assCue).filter(Boolean))
+    .sort((a, b) => a.from - b.from)
+    .filter((c) => {
+      const key = `${c.from} ${c.to} ${c.body}`
+      return !seen.has(key) && seen.add(key)
+    })
+  if (!cues.length) return null
+  const blocks = cues.map((c) => `${vttTime(c.from)} --> ${vttTime(c.to)}${c.top ? ' line:0' : ''}\n${c.body}\n`)
+  return ['WEBVTT\n', ...blocks].join('\n')
+}
+
 export function toVtt(text) {
   const format = detectFormat(text)
   if (format === 'vtt') return { vtt: clean(text).trimStart(), format }
   if (format === 'srt') return { vtt: srtToVtt(text), format }
+  if (format === 'ass') return { vtt: assToVtt(text), format }
   return { vtt: null, format }
 }
 
