@@ -166,3 +166,33 @@ describe('autoAnswer with typographic titles', () => {
     expect(ask(['1 A – B', '2 A — B'], 'A - B')).toBeNull()
   })
 })
+
+describe('selfTest', () => {
+  const link = 'All links:\nSelected link:\nhttps://cdn.example/a.m3u8\n'
+  const make = (runImpl) => createAniCliBridge({
+    toolManager: { toolPaths: () => ({ bash: 'bash', aniCli: 'ani-cli' }) },
+    server: { registerSession() {}, unregisterSession() {}, port: 1, token: 't' },
+    bridges: { menu: 'm', player: 'p' }, getSettings: () => DEFAULT_SETTINGS, historyDir: 'h', runImpl,
+  })
+  const result = (r) => make(() => ({ done: Promise.resolve({ code: 0, stdout: '', stderr: '', killed: false, ...r }), kill() {} })).selfTest()
+  it('is ok when ani-cli prints a link', async () => {
+    expect(await result({ stdout: link })).toBe('ok')
+  })
+  it('is timeout when the run was killed by its time limit', async () => {
+    expect(await result({ code: 1, killed: true })).toBe('timeout')
+  })
+  it('is failed on a non-zero exit or output without a link', async () => {
+    expect(await result({ code: 1 })).toBe('failed')
+    expect(await result({ stdout: 'nothing' })).toBe('failed')
+  })
+  it('is failed when the session cannot start', async () => {
+    expect(await make(() => { throw new Error('spawn') }).selfTest()).toBe('failed')
+  })
+  it('gives selfTest and probeTitle 90 seconds by default', async () => {
+    const limits = []
+    const bridge = make((bash, args, { timeoutMs }) => { limits.push(timeoutMs); return { done: Promise.resolve({ code: 0, stdout: '', stderr: '' }), kill() {} } })
+    await bridge.selfTest()
+    await bridge.probeTitle({ query: 'a', episode: 1 }).done
+    expect(limits).toEqual([90000, 90000])
+  })
+})

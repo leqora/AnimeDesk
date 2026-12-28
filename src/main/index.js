@@ -353,7 +353,7 @@ async function main() {
   health.run({ optimistic: true }).then(() => health.dailyUpdate({ enabled: settings.get().autoUpdateTools, now: new Date().toISOString() }))
     .then(() => health.whenIdle())
     .then(() => { if (settings.get().mpvModernUi) return toolManager.installOptional() })
-  setInterval(() => { if (health.get().reason === 'source-down') health.run() }, SIX_HOURS)
+  setInterval(() => { if (['source-down', 'source-slow'].includes(health.get().reason)) health.run() }, SIX_HOURS)
 
   app.on('window-all-closed', () => { if (!shouldHideOnClose({ closeToTray: settings.get().closeToTray, quitting })) app.quit() })
   app.on('before-quit', () => { quitting = true; airingWatcher.stop(); autoDownloader.stop(); aniListSync.stop(); sequels.stop(); recommendations.stop(); schedule.stop(); discover.stop(); dataBackup.stop(); aniListAuth.dispose(); downloads.dispose(); tray?.destroy(); stopPositionEvents(); watch.dispose(); server.stop(); streams.stop() })

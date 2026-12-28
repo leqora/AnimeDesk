@@ -123,7 +123,7 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
       server.unregisterSession(sessionId)
       const ok = r.code === 0
       const error = ok ? null : (cancelled || r.killed ? 'cancelled' : mapError(r.stderr))
-      return { ok, code: r.code, stdout: r.stdout, stderr: stripAnsi(r.stderr), error }
+      return { ok, code: r.code, stdout: r.stdout, stderr: stripAnsi(r.stderr), error, killed: Boolean(r.killed) }
     })
     return { sessionId, done, kill: () => { cancelled = true; proc.kill() } }
   }
@@ -131,7 +131,7 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
   // ani-cli picks a lone search result itself (nth() skips the menu), so its title never reaches ANI_CLI_MENU;
   // the only place it leaves ani-cli is the player's --force-media-title. A quiet second run of the same search
   // with -S 1 hands it to a "player" that only reads the title and plays nothing. Resolves to the title or null.
-  function probeTitle({ query, episode, quality = null, mode = null, timeoutMs = 30000 }) {
+  function probeTitle({ query, episode, quality = null, mode = null, timeoutMs = 90000 }) {
     let title = null
     let s
     try {
@@ -147,13 +147,16 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
     return { done: s.done.then(() => title, () => title), kill: s.kill }
   }
 
-  async function selfTest({ timeoutMs = 30000 } = {}) {
+  // 'timeout' means the source was too slow to judge; only 'failed' says something is broken.
+  async function selfTest({ timeoutMs = 90000 } = {}) {
     try {
       const s = startSession({ query: 'one piece', player: 'debug', index: 1, episodes: 1, onMenu: async ({ lines }) => lines[0] ?? null, timeoutMs })
       const r = await s.done
-      return r.ok && /Selected link:\s*\n\s*https?:\/\//.test(stripAnsi(r.stdout))
+      if (r.ok && /Selected link:\s*\n\s*https?:\/\//.test(stripAnsi(r.stdout))) return 'ok'
+      // selfTest never calls kill() itself, so a killed run hit the time limit
+      return r.killed ? 'timeout' : 'failed'
     } catch {
-      return false
+      return 'failed'
     }
   }
 
