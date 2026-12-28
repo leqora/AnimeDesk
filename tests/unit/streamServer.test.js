@@ -728,3 +728,42 @@ describe('streamServer playlist length', () => {
     }
   })
 })
+
+describe('streamServer open failures', () => {
+  // a segment that answers as `plan` says, one entry per request: 'ok', 'gone' (404) or 'break'
+  async function segment(plan) {
+    routes['/p/index.m3u8'] = (req, res) => res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }).end('#EXTM3U\n#EXTINF:4,\n0.ts\n')
+    routes['/p/0.ts'] = (req, res) => {
+      const step = plan.shift()
+      if (step === 'gone') return res.writeHead(404).end()
+      res.writeHead(req.headers.range ? 206 : 200, { 'Content-Type': 'video/mp2t', 'Content-Length': '6' })
+      if (step === 'ok') return res.end('abcdef')
+      res.write('abc', () => setTimeout(() => res.destroy(), 20))
+    }
+    const reg = streams.register({ url: `${upBase}/p/index.m3u8`, referrer: 'https://ref.example/', patience: 'download' })
+    const url = (await (await fetch(reg.playlistUrl)).text()).split('\n').find((l) => l.startsWith('http://127.0.0.1'))
+    const get = async (from) => {
+      try { await (await fetch(url, from == null ? {} : { headers: { Range: `bytes=${from}-` } })).arrayBuffer() } catch { /* broken on purpose */ }
+      await new Promise((r) => setTimeout(r, 20))
+      return streams.stats(reg.id).failed
+    }
+    return get
+  }
+  it('clears a failure when the same segment is served later, counting each URL once', async () => {
+    const get = await segment(['gone', 'gone', 'ok'])
+    expect(await get()).toBe(1)
+    expect(await get()).toBe(1)
+    expect(await get()).toBe(0)
+  })
+  it('clears a broken body only by a complete answer from the same start', async () => {
+    const get = await segment(['break', 'ok', 'ok'])
+    expect(await get()).toBe(1)
+    expect(await get(3)).toBe(1)
+    expect(await get()).toBe(0)
+  })
+  it('keeps a failure open while the later answers break too', async () => {
+    const get = await segment(['break', 'break'])
+    expect(await get()).toBe(1)
+    expect(await get()).toBe(1)
+  })
+})

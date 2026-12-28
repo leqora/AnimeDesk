@@ -177,7 +177,7 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     const id = crypto.randomUUID()
     const fromReferrer = referrer ? new URL(referrer).origin : null
     const audio = /^https?:\/\//i.test(audioUrl ?? '') ? audioUrl : null
-    playbacks.set(id, { playlist: url, sub: subUrl, audio, patience, referrer, origin: origin ?? fromReferrer, failed: 0, urls: [], index: new Map() })
+    playbacks.set(id, { playlist: url, sub: subUrl, audio, patience, referrer, origin: origin ?? fromReferrer, failures: new Map(), urls: [], index: new Map() })
     return { id, playlistUrl: `${base(id)}/${audio ? 'master' : 'playlist'}`, previewUrl: `${base(id)}/preview`, subtitleUrl: subUrl ? `${base(id)}/sub` : null }
   }
 
@@ -209,8 +209,25 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     const entry = kind === 'playlist' || kind === 'master' || kind === 'preview'
     const download = pb.patience === 'download'
     const maxLimited = !waitsOutLimits ? 1 : download ? DOWNLOAD_WAITS.length + 1 : 2
-    let counted = false
-    const countFailure = () => { if (waitsOutLimits && !counted) { counted = true; pb.failed++ } }
+    // A failure stays open until the same URL is served to its end. A body that broke off is only made good
+    // by an answer from the same range start: the client may already hold the bytes before a later one.
+    const from = Number(/^bytes=(\d+)-/.exec(req.headers.range ?? '')?.[1] ?? 0)
+    const countFailure = (brokeOff = false) => {
+      if (!waitsOutLimits) return
+      const open = pb.failures.get(url) ?? { whole: false, brokenFrom: new Set() }
+      if (brokeOff) open.brokenFrom.add(from)
+      else open.whole = true
+      pb.failures.set(url, open)
+    }
+    const served = () => {
+      const open = pb.failures.get(url)
+      if (!open || !waitsOutLimits) return
+      open.whole = false
+      open.brokenFrom.delete(from)
+      if (!open.brokenFrom.size) pb.failures.delete(url)
+    }
+    // 'finish' fires only when the whole answer went out, never for one that was destroyed
+    const trackSuccess = (status) => { if (status < 400 && req.method !== 'HEAD') res.once('finish', served) }
     const drop = async (r) => { try { await r.body?.cancel() } catch { /* already closed */ } }
     let errorsLeft = kind === 'r' ? 2 : 1
     let limited = 0
@@ -257,17 +274,20 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
         if (text.trimStart().startsWith('#EXTM3U')) {
           const body = playlistBody(pb, id, kind, text, up.url || url)
           // ffmpeg (downloads) calls a chunked playlist an I/O error once the episode ends, so state the length
+          trackSuccess(up.status)
           return res.writeHead(up.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' })
             .end(body)
         }
+        trackSuccess(up.status)
         return res.writeHead(up.status, { ...CORS, 'Content-Type': type || 'application/octet-stream' }).end(text)
       }
       const out = { ...CORS, 'Content-Type': type || 'application/octet-stream' }
       for (const h of ['content-length', 'content-range', 'accept-ranges']) { const v = up.headers.get(h); if (v) out[h] = v }
       res.writeHead(up.status, out)
       if (req.method === 'HEAD' || !body) return res.end()
+      trackSuccess(up.status)
       // a body that breaks off is a failed segment too, unless it was our own client that left
-      Readable.fromWeb(body).on('error', () => { if (!ac.signal.aborted && up.status < 400) countFailure(); res.destroy() }).pipe(res)
+      Readable.fromWeb(body).on('error', () => { if (!ac.signal.aborted && up.status < 400) countFailure(true); res.destroy() }).pipe(res)
     } catch {
       if (ac.signal.aborted) return res.destroy() // our own client left: not a failure
       if (!res.headersSent) { countFailure(); res.writeHead(502, CORS).end() }
@@ -322,7 +342,7 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     stop: () => new Promise((resolve) => { if (!server) return resolve(); server.closeAllConnections?.(); server.close(() => resolve()) }),
     register,
     registerFile,
-    stats: (id) => ({ failed: playbacks.get(id)?.failed ?? 0 }),
+    stats: (id) => ({ failed: playbacks.get(id)?.failures?.size ?? 0 }),
     unregister: (id) => { playbacks.delete(id) },
   }
 }
