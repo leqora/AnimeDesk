@@ -229,6 +229,15 @@ describe('streamServer', () => {
     fs.writeFileSync(path.join(dir, 'E 1.vtt'), 'WEBVTT\n\n00:01.000 --> 00:02.000\nvtt\n')
     expect(await (await fetch(streams.registerFile(video).subtitleUrl)).text()).toContain('\nvtt\n')
   })
+  it('prefers an .en.vtt or .en.srt over an .ass next to the video', async () => {
+    const video = path.join(dir, 'P 1.mp4')
+    fs.writeFileSync(video, 'x')
+    fs.writeFileSync(path.join(dir, 'P 1.ass'), '[Script Info]\nTitle: x\n')
+    fs.writeFileSync(path.join(dir, 'P 1.en.srt'), '1\n00:00:01,000 --> 00:00:02,000\nen-srt\n')
+    const sub = await fetch(streams.registerFile(video).subtitleUrl)
+    expect(sub.status).toBe(200)
+    expect(await sub.text()).toContain('en-srt')
+  })
   it('finds a local .ass and .en.ass next to the video', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'animedesk-ass-'))
     const video = path.join(dir, 'S 1.mp4')
