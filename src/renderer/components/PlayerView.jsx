@@ -28,12 +28,13 @@ import { trackMax, bufferedRanges, sameRanges, segmentAt, isLastEpisode, quality
 
 const PROGRESS_MS = 5000
 const QUALITY_FLASH_MS = 4000
+const BLOCKED_FLASH_MS = 4000
 const CLICK_DELAY_MS = 220
 const EXPAND_GUARD_MS = 400 // the click that expands the mini must not continue as a click / double click on the full video
 const ENDING_FALLBACK_S = 30
 
 const headStatus = (url) => fetch(url, { method: 'HEAD' }).then((r) => r.status)
-export function PlayerView({ open, settings, fullscreen, onSettings, onClose, initialRate = 1, onRate, onIdleChange, holdControls = false, mini = false, miniCorner = 'br', onMinimize, onExpand, onMiniCorner, quietMount = false, HlsImpl = Hls, probeSub = headStatus }) {
+export function PlayerView({ open, settings, fullscreen, onSettings, onClose, initialRate = 1, onRate, onIdleChange, holdControls = false, mini = false, miniCorner = 'br', onMinimize, onExpand, onMiniCorner, quietMount = false, blocked = null, HlsImpl = Hls, probeSub = headStatus }) {
   const api = useApi()
   const t = useT()
   const root = useRef(null)
@@ -116,7 +117,7 @@ export function PlayerView({ open, settings, fullscreen, onSettings, onClose, in
   const segment = segmentAt(time, skips)
   const inEnding = !end && !lastEpisode && (segment === 'ed' || (!skips?.ed && duration > 0 && time >= duration - ENDING_FALLBACK_S))
   // latest props for long-lived handlers (keydown, intervals, hls.js callbacks) so they are never stale
-  const latest = useLatest({ api, open, onClose, fullscreen, inEnding, mini })
+  const latest = useLatest({ api, open, onClose, fullscreen, inEnding, mini, blocked })
 
   const readQuality = () => setQuality(qualityLabel(video.current?.videoHeight))
   useEffect(() => {
@@ -131,6 +132,12 @@ export function PlayerView({ open, settings, fullscreen, onSettings, onClose, in
   }
   const close = (reason) => {
     if (closed.current) return
+    // Another episode cannot start now: stay, say why, and leave the end card for a manual choice.
+    if ((reason === 'next' || reason === 'prev') && latest.current.blocked) {
+      flash.show(latest.current.blocked, BLOCKED_FLASH_MS)
+      if (ending.end === 'countdown') ending.cancel()
+      return
+    }
     closed.current = true
     // leaving for the next episode during the ending counts as having watched it all
     if (reason === 'next' && latest.current.inEnding) maxPercent.current = 100
@@ -263,6 +270,7 @@ export function PlayerView({ open, settings, fullscreen, onSettings, onClose, in
               <button type="button" className="primary" onClick={() => close('next')}>{t('player.next')}</button>
             </div>
           )}
+          {blocked && flash.text === blocked && <div className="player__flash hud" role="status">{flash.text}</div>}
         </MiniChrome>
       ) : (
         <>

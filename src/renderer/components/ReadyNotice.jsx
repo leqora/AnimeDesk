@@ -1,12 +1,15 @@
 import { useT } from '../i18n/I18nContext.jsx'
+import { canPlay } from '../../shared/health.js'
 
-export function ReadyNotice({ ready, onOpenWizard }) {
+export function ReadyNotice({ health, onOpenWizard, onRecheck }) {
   const t = useT()
-  if (ready) return null
+  if (!health || canPlay(health)) return null
+  const missing = health.reason === 'missing-tools'
   return (
     <div className="notice notice--warn" role="alert">
-      <span>{t('gate.blocked')}</span>
-      <button type="button" onClick={onOpenWizard}>{t('health.openWizard')}</button>
+      <span>{t(missing ? 'gate.blocked' : `health.${health.reason}`)}</span>
+      {missing && <button type="button" onClick={onOpenWizard}>{t('health.openWizard')}</button>}
+      {!missing && health.reason !== 'updating' && <button type="button" onClick={onRecheck}>{t('health.recheck')}</button>}
     </div>
   )
 }

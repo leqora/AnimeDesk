@@ -997,3 +997,102 @@ describe('PlayerView subtitles', () => {
     })
   })
 })
+
+describe('PlayerView while playing cannot start', () => {
+  const blocked = 'Izvor trenutno ne radi'
+  const manual = { ...DEFAULT_SETTINGS, autoNext: false }
+  const flashText = () => document.querySelector('.player__flash')?.textContent ?? null
+
+  it.each([
+    ['the next button', () => fireEvent.click(screen.getByRole('button', { name: 'Sledeća epizoda' }))],
+    ['the previous button', () => fireEvent.click(screen.getByRole('button', { name: 'Prethodna epizoda' }))],
+    ['the N key', () => fireEvent.keyDown(window, { key: 'n' })],
+  ])('keeps the player open and says why on %s', (_, press) => {
+    const a = view(open(), { blocked })
+    a.meta()
+    press()
+    expect(a.onClose).not.toHaveBeenCalled()
+    expect(a.api.player.closed).not.toHaveBeenCalled()
+    expect(flashText()).toBe(blocked)
+  })
+
+  it('keeps the player open on the skip-to-next button', () => {
+    const a = view(open(), { blocked })
+    a.meta()
+    a.video.currentTime = 1390
+    fireEvent(a.video, new Event('timeupdate'))
+    fireEvent.click(document.querySelector('.player__next'))
+    expect(a.onClose).not.toHaveBeenCalled()
+    expect(flashText()).toBe(blocked)
+  })
+
+  it('stops auto-next on a usable end card, saying why only once', () => {
+    vi.useFakeTimers()
+    try {
+      const a = view(open(), { blocked })
+      a.meta()
+      act(() => { fireEvent(a.video, new Event('ended')) })
+      for (let i = 0; i < 10; i++) act(() => vi.advanceTimersByTime(1000))
+      expect(flashText()).toBe(blocked)
+      expect(a.onClose).not.toHaveBeenCalled()
+      expect(screen.queryByText(/Sledeća epizoda za/)).not.toBeInTheDocument()
+      for (let i = 0; i < 20; i++) act(() => vi.advanceTimersByTime(1000))
+      expect(flashText()).toBeNull()
+      const card = within(document.querySelector('.player__card'))
+      expect(card.getByRole('button', { name: 'Nazad' })).toBeInTheDocument()
+      // no longer blocked: the card's Next works
+      a.rerender({ blocked: null })
+      fireEvent.click(card.getByRole('button', { name: 'Sledeća epizoda' }))
+      expect(a.onClose).toHaveBeenCalledWith('next')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ends the countdown when "play now" is blocked', () => {
+    const a = view(open(), { blocked })
+    a.meta()
+    act(() => { fireEvent(a.video, new Event('ended')) })
+    fireEvent.click(screen.getByRole('button', { name: 'Pusti sada' }))
+    expect(flashText()).toBe(blocked)
+    expect(screen.queryByText(/Sledeća epizoda za/)).not.toBeInTheDocument()
+    expect(a.onClose).not.toHaveBeenCalled()
+  })
+
+  it('follows a state that changes during playback', () => {
+    const a = view(open(), { settings: manual })
+    a.meta()
+    a.rerender({ blocked })
+    fireEvent.keyDown(window, { key: 'n' })
+    expect(a.onClose).not.toHaveBeenCalled()
+    a.rerender({ blocked: null })
+    fireEvent.keyDown(window, { key: 'n' })
+    expect(a.onClose).toHaveBeenCalledWith('next')
+  })
+
+  it('follows the same rule in the mini player', () => {
+    const a = view(open(), { settings: manual, mini: true, blocked })
+    a.meta()
+    act(() => { fireEvent(a.video, new Event('ended')) })
+    fireEvent.click(screen.getByRole('button', { name: 'Sledeća epizoda' }))
+    expect(a.onClose).not.toHaveBeenCalled()
+    expect(flashText()).toBe(blocked)
+  })
+
+  it.each([
+    ['back', {}, () => fireEvent.click(screen.getByRole('button', { name: 'Nazad' }))],
+    ['nav', { mini: true }, () => fireEvent.click(screen.getByRole('button', { name: 'Zatvori' }))],
+  ])('never blocks %s', (reason, extra, press) => {
+    const a = view(open(), { blocked, ...extra })
+    a.meta()
+    press()
+    expect(a.onClose).toHaveBeenCalledWith(reason)
+  })
+
+  it('never blocks the external player', async () => {
+    const a = view(open({ kind: 'file', src: 'http://127.0.0.1:9/s/t/f1/file', subtitleUrl: null }), { blocked })
+    await act(async () => { fireEvent.error(a.video) })
+    fireEvent.click(screen.getByRole('button', { name: /Pusti u spoljnom plejeru/ }))
+    expect(a.onClose).toHaveBeenCalledWith('external')
+  })
+})

@@ -32,6 +32,7 @@ async function start({ fullscreen = false, library = [] } = {}) {
   const api = makeFakeApi({
     window: { getFullscreen: vi.fn(async () => fullscreen) },
     library: { list: vi.fn(async () => library) },
+    health: { onChange: vi.fn((f) => { cb.health = f; return () => {} }) },
     stats: { onAchievements: vi.fn((f) => { cb.achievements = f; return () => {} }) },
     player: { onOpen: vi.fn((f) => { cb.open = f; return () => {} }), onRetry: vi.fn((f) => { cb.retry = f; return () => {} }), onClose: vi.fn((f) => { cb.close = f; return () => {} }) },
     watch: { onSessionEnd: vi.fn(sub(ends)), onPlaying: vi.fn(sub(playings)), onMenu: vi.fn(sub(menus)), onTitle: vi.fn(sub(titles)) },
@@ -83,6 +84,19 @@ describe('App mini player', () => {
     expect(profile).toBeDefined()
     expect(document.querySelector('main.content')).not.toHaveAttribute('inert')
     expect(document.querySelector('.profile-section')).not.toBeNull()
+  })
+
+  it('a source that stops working during playback keeps the player open on next, full and mini', async () => {
+    const s = await start()
+    await s.open()
+    act(() => s.cb.health({ light: 'red', reason: 'source-down' }))
+    fireEvent.keyDown(window, { key: 'n' })
+    expect(document.querySelector('.player__flash')).toHaveTextContent('Izvor trenutno ne radi')
+    fireEvent.click(screen.getByRole('button', { name: 'Mini plejer' }))
+    await waitFor(() => expect(mini()).not.toBeNull())
+    expect(document.querySelector('video')).not.toBeNull()
+    expect(s.api.player.closed).not.toHaveBeenCalled()
+    expect(s.api.watch.start).not.toHaveBeenCalled()
   })
 
   it('top bar page click minimizes instead of closing', async () => {

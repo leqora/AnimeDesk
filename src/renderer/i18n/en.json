@@ -43,6 +43,7 @@
   "search.addToWatchlist": "Add to watchlist",
   "search.cancel": "Cancel",
   "search.searching": "Searching…",
+  "search.slowSource": "The source is slow, this can take up to a minute.",
   "search.refreshing": "Refreshing the episode list…",
   "search.titlePending": "Finding the title…",
   "search.titleUnknown": "“{query}”",
