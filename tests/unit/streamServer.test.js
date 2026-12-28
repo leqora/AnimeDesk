@@ -691,6 +691,20 @@ describe('streamServer broken segment bodies', () => {
     await expect(fetch(url).then((r) => r.arrayBuffer())).rejects.toThrow()
     expect(streams.stats(reg.id).failed).toBe(1)
   })
+  it('does not count a segment our own client left before its first bytes came', async () => {
+    const { reg, url } = await segment(false)
+    let asked
+    const reached = new Promise((r) => { asked = r })
+    routes['/p/0.ts'] = (req, res) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.flushHeaders(); asked() }
+    const ac = new AbortController()
+    const res = fetch(url, { signal: ac.signal })
+    await reached
+    await new Promise((r) => setTimeout(r, 50))
+    ac.abort()
+    await expect(res).rejects.toThrow()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(streams.stats(reg.id).failed).toBe(0)
+  })
   it('does not count a segment our own client gave up on', async () => {
     const { reg, url } = await segment(false)
     const ac = new AbortController()

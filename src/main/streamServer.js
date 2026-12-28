@@ -269,6 +269,7 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       // a body that breaks off is a failed segment too, unless it was our own client that left
       Readable.fromWeb(body).on('error', () => { if (!ac.signal.aborted && up.status < 400) countFailure(); res.destroy() }).pipe(res)
     } catch {
+      if (ac.signal.aborted) return res.destroy() // our own client left: not a failure
       if (!res.headersSent) { countFailure(); res.writeHead(502, CORS).end() }
       else res.destroy()
     }
