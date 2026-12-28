@@ -230,6 +230,7 @@ describe('streamServer', () => {
     expect(await (await fetch(streams.registerFile(video).subtitleUrl)).text()).toContain('\nvtt\n')
   })
   it('prefers an .en.vtt or .en.srt over an .ass next to the video', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'animedesk-ass-order-'))
     const video = path.join(dir, 'P 1.mp4')
     fs.writeFileSync(video, 'x')
     fs.writeFileSync(path.join(dir, 'P 1.ass'), '[Script Info]\nTitle: x\n')
