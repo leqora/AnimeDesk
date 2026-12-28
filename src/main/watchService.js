@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import { EVENTS } from '../shared/channels.js'
-import { animeLineTitle, normalizeTitle } from '../shared/domain.js'
+import { animeLineTitle, normalizeTitle, titleKey } from '../shared/domain.js'
 import { autoAnswer, menuKind, parsePlayerArgs, parseQualityFallback } from './aniCliBridge.js'
 import { decideWatched } from './playerMonitor.js'
 import { isLastEpisode, nextEpisodeNumber } from '../shared/player.js'
@@ -25,7 +25,7 @@ export function createWatchService({ aniCli, player, internalPlayer = null, libr
   let prefetch = null // the one quiet session for the next episode (running or parked at onPlay)
   let prefetchTimer = null
   const externals = new Map() // id -> { title, episode, quit } for every running external mpv, in start order
-  const sameKey = (a, b) => a != null && b != null && a.forTitle === b.forTitle && a.episode === b.episode && a.quality === b.quality && a.mode === b.mode
+  const sameKey = (a, b) => a != null && b != null && titleKey(a.forTitle) === titleKey(b.forTitle) && a.episode === b.episode && a.quality === b.quality && a.mode === b.mode
   const budgetKey = (info) => `${info.title}|${info.episode}`
 
   function afterPlayback({ title, episode, maxPercent }) {

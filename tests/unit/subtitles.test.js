@@ -1,6 +1,6 @@
 // tests/unit/subtitles.test.js
 import { describe, it, expect } from 'vitest'
-import { detectFormat, srtToVtt, toVtt, parseCueText, activeCues, isTopCue, clampOffset, formatOffset, subtitleStyleVars, DEFAULT_SUBTITLES, SUBTITLE_FONT_STACKS } from '../../src/shared/subtitles.js'
+import { detectFormat, srtToVtt, assToVtt, toVtt, parseCueText, activeCues, isTopCue, clampOffset, formatOffset, subtitleStyleVars, DEFAULT_SUBTITLES, SUBTITLE_FONT_STACKS } from '../../src/shared/subtitles.js'
 
 const SRT = '1\n00:00:01,000 --> 00:00:03,500\nHello, world\n\n2\n00:00:04,000 --> 00:00:06,000\n<i>Second</i>\nline two\n'
 
@@ -37,12 +37,102 @@ describe('srtToVtt', () => {
   })
 })
 
+const ASS_HEAD = `[Script Info]
+; a comment
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,20
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`
+const line = (start, end, text, kind = 'Dialogue') => `${kind}: 0,${start},${end},Default,,0,0,0,,${text}`
+const ass = (...lines) => ASS_HEAD + lines.join('\n') + '\n'
+const plain = (text) => ass(line('0:00:01.00', '0:00:02.00', text))
+const cue = (body, settings = '') => `WEBVTT\n\n00:00:01.000 --> 00:00:02.000${settings}\n${body}\n`
+
+describe('assToVtt', () => {
+  it('converts times and keeps commas in the text', () => {
+    expect(assToVtt(ass(line('0:00:01.50', '1:02:03.04', 'Well, well, well')))).toBe('WEBVTT\n\n00:00:01.500 --> 01:02:03.040\nWell, well, well\n')
+  })
+  it('takes the field order from the Format line of [Events]', () => {
+    const src = '[Script Info]\n\n[Events]\nFormat: Style, End, Start, Text\nDialogue: Default,0:00:02.00,0:00:01.00,Hi, you\n'
+    expect(assToVtt(src)).toBe(cue('Hi, you'))
+  })
+  it('handles line breaks, hard spaces and override tags', () => {
+    expect(assToVtt(plain('{\\i1}one{\\i0}\\Ntwo\\nthree\\hfour'))).toBe(cue('one\ntwo\nthree four'))
+  })
+  it('never leaves an empty line inside a cue', () => {
+    expect(assToVtt(plain('one\\N\\N{\\i1}\\Ntwo\\N'))).toBe(cue('one\ntwo'))
+  })
+  it('escapes markup and keeps "-->" out of cue text', () => {
+    expect(assToVtt(plain('<b> & -->'))).toBe(cue('&lt;b&gt; &amp; -&gt;'))
+  })
+  it('moves {\\an7}-{\\an9} lines to the top', () => {
+    expect(assToVtt(plain('{\\an8}Sign'))).toBe(cue('Sign', ' line:0'))
+    expect(assToVtt(plain('{\\an2}Low'))).toBe(cue('Low'))
+  })
+  it('drops comments, drawings and karaoke lines', () => {
+    const src = ass(
+      line('0:00:01.00', '0:00:02.00', 'Kept'),
+      line('0:00:01.00', '0:00:02.00', 'Note', 'Comment'),
+      line('0:00:01.00', '0:00:02.00', '{\\p1}m 0 0 l 10 0 10 10{\\p0}'),
+      line('0:00:01.00', '0:00:02.00', '{\\k20}ka'),
+      line('0:00:01.00', '0:00:02.00', '{\\K20}ra'),
+      line('0:00:01.00', '0:00:02.00', '{\\kf20}o'),
+      line('0:00:01.00', '0:00:02.00', '{\\fad(1,1)\\ko20}ke'),
+    )
+    expect(assToVtt(src)).toBe(cue('Kept'))
+  })
+  it('drops a positioned line only when a plain line overlaps it', () => {
+    const out = assToVtt(ass(
+      line('0:00:01.00', '0:00:10.00', 'Long talk'),
+      line('0:00:02.00', '0:00:03.00', 'Talk'),
+      line('0:00:05.00', '0:00:06.00', '{\\pos(10,20)}Covered sign'),
+      line('0:00:09.50', '0:00:11.00', '{\\move(0,0,5,5)}Covered mover'),
+      line('0:00:10.00', '0:00:11.00', '{\\pos(10,20)}Touching sign'),
+      line('0:00:20.00', '0:00:21.00', '{\\an8\\pos(10,20)}Lone sign'),
+      line('0:00:20.00', '0:00:21.00', '{\\move(0,0,5,5)}Lone mover'),
+    ))
+    expect(out).not.toContain('Covered')
+    expect(out).toContain('00:00:10.000 --> 00:00:11.000\nTouching sign\n')
+    expect(out).toContain('00:00:20.000 --> 00:00:21.000 line:0\nLone sign\n')
+    expect(out).toContain('Lone mover')
+  })
+  it('shows the same text at the same time once and sorts by start', () => {
+    const out = assToVtt(ass(
+      line('0:00:03.00', '0:00:04.00', 'Second'),
+      line('0:00:01.00', '0:00:02.00', 'First'),
+      line('0:00:01.00', '0:00:02.00', '{\\b1}First'),
+    ))
+    expect(out).toBe('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nFirst\n\n00:00:03.000 --> 00:00:04.000\nSecond\n')
+  })
+  it('accepts CRLF and a BOM', () => {
+    expect(assToVtt('\uFEFF' + plain('Hi').replace(/\n/g, '\r\n'))).toBe(cue('Hi'))
+  })
+  it('returns null when no line is usable', () => {
+    expect(assToVtt(ASS_HEAD)).toBeNull()
+    expect(assToVtt(ass(line('0:00:02.00', '0:00:02.00', 'Zero'), line('0:00:03.00', '0:00:01.00', 'Back'), line('bad', '0:00:01.00', 'Bad'), line('0:00:01.00', '0:00:02.00', '{\\i1}')))).toBeNull()
+    expect(assToVtt('[Script Info]\n')).toBeNull()
+  })
+  it('converts a long file full of positioned lines quickly', () => {
+    const at = (s) => `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}.00`
+    const lines = Array.from({ length: 30000 }, (_, i) => line(at(i), at(i + 1), i % 2 ? `{\\pos(1,1)}s${i}` : `t${i}`))
+    const t0 = performance.now()
+    expect(assToVtt(ass(...lines))).toContain('s29999')
+    expect(performance.now() - t0).toBeLessThan(2000)
+  })
+})
+
 describe('toVtt', () => {
   it('passes VTT through, converts SRT, rejects the rest', () => {
     expect(toVtt('\uFEFFWEBVTT\n')).toEqual({ vtt: 'WEBVTT\n', format: 'vtt' })
     expect(toVtt(SRT).format).toBe('srt')
     expect(toVtt(SRT).vtt.startsWith('WEBVTT\n\n1\n00:00:01.000')).toBe(true)
     expect(toVtt('[Script Info]\n')).toEqual({ vtt: null, format: 'ass' })
+    expect(toVtt(plain('Hi'))).toEqual({ vtt: cue('Hi'), format: 'ass' })
     expect(toVtt('garbage')).toEqual({ vtt: null, format: 'unknown' })
   })
 })

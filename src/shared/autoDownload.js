@@ -6,7 +6,7 @@ import { airedCount } from './airing.js'
 export const SOURCE_LAG_MS = 20 * 60 * 1000
 export const MAX_PER_CHECK = 3
 export const GIVE_UP_MS = 3 * 24 * 3600 * 1000
-export const RETRYABLE_ERRORS = ['episode-not-released', 'no-sources', 'blocked', 'unknown']
+export const RETRYABLE_ERRORS = ['episode-not-released', 'no-sources', 'blocked', 'unknown', 'incomplete']
 
 const RETRY_DELAYS_MIN = [30, 60, 120, 240]
 

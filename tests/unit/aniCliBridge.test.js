@@ -30,12 +30,18 @@ describe('aniCliBridge helpers', () => {
   })
   it('parses player args from ani-cli', () => {
     const p = parsePlayerArgs(['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'])
-    expect(p).toEqual({ mpvArgs: ['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'], title: 'Re:Zero', episode: '12.5', url: 'https://v.m3u8', referrer: 'https://r', subUrl: null })
+    expect(p).toEqual({ mpvArgs: ['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'], title: 'Re:Zero', episode: '12.5', url: 'https://v.m3u8', referrer: 'https://r', subUrl: null, audioUrl: null, origin: null })
   })
   it('extracts referrer and subtitle url from the player args', () => {
     const args = ['--referrer=https://ref.example/', '--sub-file=https://cdn.example/subs/a.vtt', '--force-media-title=Show Episode 3', 'https://cdn.example/1080/index.m3u8']
-    expect(parsePlayerArgs(args)).toEqual({ mpvArgs: args, title: 'Show', episode: '3', url: 'https://cdn.example/1080/index.m3u8', referrer: 'https://ref.example/', subUrl: 'https://cdn.example/subs/a.vtt' })
+    expect(parsePlayerArgs(args)).toEqual({ mpvArgs: args, title: 'Show', episode: '3', url: 'https://cdn.example/1080/index.m3u8', referrer: 'https://ref.example/', subUrl: 'https://cdn.example/subs/a.vtt', audioUrl: null, origin: null })
     expect(parsePlayerArgs(['--force-media-title=X Episode 1', 'https://v'])).toMatchObject({ referrer: null, subUrl: null })
+  })
+  it('extracts the separate audio url and the Origin header from the player args', () => {
+    const args = ['--http-header-fields=Origin: https://host.example', '--audio-file=https://cdn.example/audio/index.m3u8', '--force-media-title=Show Episode 3', 'https://cdn.example/video/index.m3u8']
+    expect(parsePlayerArgs(args)).toMatchObject({ origin: 'https://host.example', audioUrl: 'https://cdn.example/audio/index.m3u8', url: 'https://cdn.example/video/index.m3u8', mpvArgs: args })
+    expect(parsePlayerArgs(['--http-header-fields=X-A: 1,origin:https://o.example', 'https://v']).origin).toBe('https://o.example')
+    expect(parsePlayerArgs(['--http-header-fields=X-A: 1', 'https://v']).origin).toBeNull()
   })
   it('builds env with a single PATH key and MSYS paths', () => {
     const env = buildEnv({
@@ -148,5 +154,51 @@ describe('activeSessions', () => {
     ds[1].resolve(ok)
     await t
     expect(bridge.activeSessions()).toBe(0)
+  })
+})
+
+describe('autoAnswer with typographic titles', () => {
+  const ask = (lines, anime) => autoAnswer('Select anime: ', lines, { anime })
+  it('ignores the episode-count suffix of a menu line', () => {
+    expect(ask(['1 Other', '2 Fake Anime (12 episodes)'], 'Fake Anime')).toBe('2 Fake Anime (12 episodes)')
+  })
+  it('finds the typographic line for a straight title', () => {
+    expect(ask(['1 Other', '2 Journey’s End'], "Journey's End")).toBe('2 Journey’s End')
+  })
+  it('lets an exact match win over a folded one', () => {
+    expect(ask(['1 Journey’s End', "2 JOURNEY'S END"], "Journey's End")).toBe("2 JOURNEY'S END")
+  })
+  it('does not guess between two folded matches', () => {
+    expect(ask(['1 A – B', '2 A — B'], 'A - B')).toBeNull()
+  })
+})
+
+describe('selfTest', () => {
+  const link = 'All links:\nSelected link:\nhttps://cdn.example/a.m3u8\n'
+  const make = (runImpl) => createAniCliBridge({
+    toolManager: { toolPaths: () => ({ bash: 'bash', aniCli: 'ani-cli' }) },
+    server: { registerSession() {}, unregisterSession() {}, port: 1, token: 't' },
+    bridges: { menu: 'm', player: 'p' }, getSettings: () => DEFAULT_SETTINGS, historyDir: 'h', runImpl,
+  })
+  const result = (r) => make(() => ({ done: Promise.resolve({ code: 0, stdout: '', stderr: '', killed: false, ...r }), kill() {} })).selfTest()
+  it('is ok when ani-cli prints a link', async () => {
+    expect(await result({ stdout: link })).toBe('ok')
+  })
+  it('is timeout when the run was killed by its time limit', async () => {
+    expect(await result({ code: 1, killed: true })).toBe('timeout')
+  })
+  it('is failed on a non-zero exit or output without a link', async () => {
+    expect(await result({ code: 1 })).toBe('failed')
+    expect(await result({ stdout: 'nothing' })).toBe('failed')
+  })
+  it('is failed when the session cannot start', async () => {
+    expect(await make(() => { throw new Error('spawn') }).selfTest()).toBe('failed')
+  })
+  it('gives selfTest and probeTitle 90 seconds by default', async () => {
+    const limits = []
+    const bridge = make((bash, args, { timeoutMs }) => { limits.push(timeoutMs); return { done: Promise.resolve({ code: 0, stdout: '', stderr: '' }), kill() {} } })
+    await bridge.selfTest()
+    await bridge.probeTitle({ query: 'a', episode: 1 }).done
+    expect(limits).toEqual([90000, 90000])
   })
 })

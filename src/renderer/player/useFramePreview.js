@@ -113,7 +113,7 @@ export function useFramePreview({ open, host, main, modeRef, frontierRef, status
     if (o.kind === 'file') {
       video.preload = 'metadata'
       video.crossOrigin = 'anonymous'
-      video.src = o.src
+      video.src = o.previewSrc ?? o.src
     } else {
       video.preload = 'auto'
       const hls = new Hls(HLS_CONFIG)
@@ -126,7 +126,7 @@ export function useFramePreview({ open, host, main, modeRef, frontierRef, status
         if (s.hovering && inst.flight && inst.flight.needsLoad) { inst.flight.needsLoad = false; hls.startLoad(inst.flight.at) }
       })
       hls.on(Hls.Events.ERROR, (_e, d) => { if (inst.alive && d?.fatal) fail() })
-      hls.loadSource(o.src)
+      hls.loadSource(o.previewSrc ?? o.src)
       hls.attachMedia(video)
     }
     parent.appendChild(video)

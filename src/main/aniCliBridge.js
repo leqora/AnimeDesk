@@ -2,7 +2,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { toMsysPath } from './paths.js'
 import { run } from './run.js'
-import { animeLineTitle } from '../shared/domain.js'
+import { animeLineTitle, titleKey } from '../shared/domain.js'
 
 export function stripAnsi(s) {
   return String(s).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '')
@@ -35,7 +35,12 @@ export function autoAnswer(prompt, lines, { anime = null, episode = null } = {})
   const kind = menuKind(prompt)
   if (kind === 'anime' && anime) {
     const want = anime.trim().toLowerCase()
-    return lines.find((l) => animeLineTitle(l).toLowerCase() === want) ?? null
+    const exact = lines.find((l) => animeLineTitle(l).toLowerCase() === want)
+    if (exact !== undefined) return exact
+    // a typographic variant is good enough only when it is the only one
+    const key = titleKey(anime)
+    const close = lines.filter((l) => titleKey(animeLineTitle(l)) === key)
+    return close.length === 1 ? close[0] : null
   }
   if (kind === 'episode' && episode != null) {
     return lines.find((l) => l.trim() === String(episode)) ?? null
@@ -48,7 +53,9 @@ export function parsePlayerArgs(args) {
   const full = opt('force-media-title') ?? ''
   const m = /^(.*) Episode (\S+)$/.exec(full)
   const url = [...args].reverse().find((a) => !a.startsWith('--')) ?? null
-  return { mpvArgs: args, title: m ? m[1] : full, episode: m ? m[2] : null, url, referrer: opt('referrer'), subUrl: opt('sub-file') }
+  // ani-cli 5.2: the CDN wants an Origin header and the audio may be a playlist of its own
+  const origin = (opt('http-header-fields') ?? '').split(',').map((h) => /^\s*origin:\s*(\S+)/i.exec(h)?.[1]).find(Boolean) ?? null
+  return { mpvArgs: args, title: m ? m[1] : full, episode: m ? m[2] : null, url, referrer: opt('referrer'), subUrl: opt('sub-file'), audioUrl: opt('audio-file'), origin }
 }
 
 export function buildEnv({ baseEnv, tools, bridges, server, sessionId, player, downloadDir, settings, historyDir, quality = null, mode = null }) {
@@ -118,7 +125,7 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
       server.unregisterSession(sessionId)
       const ok = r.code === 0
       const error = ok ? null : (cancelled || r.killed ? 'cancelled' : mapError(r.stderr))
-      return { ok, code: r.code, stdout: r.stdout, stderr: stripAnsi(r.stderr), error }
+      return { ok, code: r.code, stdout: r.stdout, stderr: stripAnsi(r.stderr), error, killed: Boolean(r.killed) }
     })
     return { sessionId, done, kill: () => { cancelled = true; proc.kill() } }
   }
@@ -126,7 +133,7 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
   // ani-cli picks a lone search result itself (nth() skips the menu), so its title never reaches ANI_CLI_MENU;
   // the only place it leaves ani-cli is the player's --force-media-title. A quiet second run of the same search
   // with -S 1 hands it to a "player" that only reads the title and plays nothing. Resolves to the title or null.
-  function probeTitle({ query, episode, quality = null, mode = null, timeoutMs = 30000 }) {
+  function probeTitle({ query, episode, quality = null, mode = null, timeoutMs = 90000 }) {
     let title = null
     let s
     try {
@@ -142,13 +149,16 @@ export function createAniCliBridge({ toolManager, server, bridges, getSettings, 
     return { done: s.done.then(() => title, () => title), kill: s.kill }
   }
 
-  async function selfTest({ timeoutMs = 30000 } = {}) {
+  // 'timeout' means the source was too slow to judge; only 'failed' says something is broken.
+  async function selfTest({ timeoutMs = 90000 } = {}) {
     try {
       const s = startSession({ query: 'one piece', player: 'debug', index: 1, episodes: 1, onMenu: async ({ lines }) => lines[0] ?? null, timeoutMs })
       const r = await s.done
-      return r.ok && /Selected link:\s*\n\s*https?:\/\//.test(stripAnsi(r.stdout))
+      if (r.ok && /Selected link:\s*\n\s*https?:\/\//.test(stripAnsi(r.stdout))) return 'ok'
+      // selfTest never calls kill() itself, so a killed run hit the time limit
+      return r.killed ? 'timeout' : 'failed'
     } catch {
-      return false
+      return 'failed'
     }
   }
 

@@ -3,30 +3,11 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { readJson, writeJsonAtomic } from './jsonStore.js'
 import { safeDirName } from './paths.js'
-import { autoAnswer, menuKind } from './aniCliBridge.js'
+import { titleKey } from '../shared/domain.js'
+import { autoAnswer, menuKind, parsePlayerArgs } from './aniCliBridge.js'
 import { RETRYABLE_ERRORS, retryDelayMs, shouldGiveUp } from '../shared/autoDownload.js'
 
-export function parseProgress(line) {
-  const m = /\[download\]\s+([\d.]+)%/.exec(line)
-  return m ? Number(m[1]) : null
-}
-
-// ani-cli names the file after its raw title, so a "/" in the title puts it in a subfolder.
-function findEpisodeFile(dir, episode) {
-  let entries
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return null }
-  for (const e of entries) {
-    const full = path.join(dir, e.name)
-    if (e.isFile() && e.name.endsWith(` Episode ${episode}.mp4`)) return full
-    if (e.isDirectory()) {
-      const found = findEpisodeFile(full, episode)
-      if (found) return found
-    }
-  }
-  return null
-}
-
-export function createDownloads({ file, aniCli, onChange = () => {}, onFinished = () => {}, now =() => new Date().toISOString(), uuid = () => crypto.randomUUID(), resolvePrefs = null, episodeLists = null, clock = Date.now, setTimeout: setTimer = setTimeout, clearTimeout: clearTimer = clearTimeout }) {
+export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, onFinished = () => {}, now =() => new Date().toISOString(), uuid = () => crypto.randomUUID(), resolvePrefs = null, episodeLists = null, clock = Date.now, setTimeout: setTimer = setTimeout, clearTimeout: clearTimer = clearTimeout }) {
   const db = readJson(file, { version: 1, items: [] }).data
   const save = () => writeJsonAtomic(file, db)
   // Unfinished items survive an app restart; whatever was running or queued comes back paused, except
@@ -37,7 +18,7 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     if (!['queued', 'downloading'].includes(i.status)) return { ...i }
     return i.auto ? { ...i, status: 'waiting', retryAt: clock() + RESTART_RETRY_MS } : { ...i, status: 'paused' }
   })
-  let active = null // { item, session }
+  let active = null // { item, session, fetch, stopped }
   let retryTimer = null
   let disposed = false
   const MAX_TIMER_MS = 2 ** 31 - 1 // setTimeout overflows beyond this
@@ -49,7 +30,8 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
 
   const emit = () => {
     db.queue = queue.filter((i) => !['done', 'cancelled'].includes(i.status))
-    save()
+    // a full disk must not stop the queue
+    try { save() } catch (err) { console.warn('downloads: saving the queue failed', err?.message) }
     armRetryTimer()
     onChange()
   }
@@ -90,13 +72,50 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     return true
   }
 
+  const samePath = (a, b) => {
+    const norm = (p) => (process.platform === 'win32' ? path.resolve(p).toLowerCase() : path.resolve(p))
+    return norm(a) === norm(b)
+  }
+  const isRegistered = (file) => db.items.some((e) => samePath(e.path, file))
+
+  function register(item, filePath) {
+    if (isRegistered(filePath)) return
+    const before = db.items
+    db.items = [...before, { id: uuid(), title: item.title, episode: item.episode, path: filePath, size: fs.statSync(filePath).size, downloadedAt: now(), ...(item.mode ? { mode: item.mode } : {}) }]
+    try { save() } catch (err) { db.items = before; throw err }
+  }
+
+  const targetDirOf = (item) => path.join(item.dir, safeDirName(item.title))
+
+  // A download that is not running can still have left its unfinished file (app quit, crash).
+  function removeLeftover(item) {
+    const dir = targetDirOf(item)
+    if (active && targetDirOf(active.item) === dir && active.item.episode === item.episode) return
+    const suffix = ` Episode ${item.episode}.part.mp4`
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        const file = path.join(dir, name)
+        if (name.endsWith(suffix) && !isRegistered(file)) fs.rmSync(file, { force: true })
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn('downloads: removing the unfinished file failed', err?.message)
+    }
+  }
+
+  function stop(job) {
+    job.stopped = true
+    job.fetch?.kill()
+    job.session.kill()
+  }
+
   function start(item) {
-    const targetDir = path.join(item.dir, safeDirName(item.title))
+    const targetDir = targetDirOf(item)
     item.status = 'downloading'
     item.percent = 0
     item.error = null
     let session
     let notFound = false
+    const job = { item, session: null, fetch: null, stopped: false }
     try {
       fs.mkdirSync(targetDir, { recursive: true }) // ani-cli never creates it
       const prefs = resolvePrefs ? resolvePrefs(item.aniCliTitle) : {}
@@ -105,9 +124,8 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
         query: item.aniCliTitle,
         quality: prefs.quality,
         mode: prefs.mode,
-        player: 'download',
+        player: 'play', // ani-cli only finds the link; the fetcher downloads it
         episodes: item.episode,
-        downloadDir: targetDir,
         onMenu: async ({ prompt, lines }) => {
           if (menuKind(prompt) === 'episode' && item.mode) {
             try { episodeLists?.set(item.aniCliTitle, item.mode, lines) } catch (err) { console.warn('downloads: saving the episode list failed', err?.message) }
@@ -116,9 +134,15 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
           if (answer == null && menuKind(prompt) === 'anime') notFound = true
           return answer
         },
-        onLine: (line) => {
-          const p = parseProgress(line)
-          if (p != null) { item.percent = p; onChange() } // progress is not worth a disk write per line
+        onPlay: async ({ args }) => {
+          if (job.stopped || job.fetch) return 1
+          job.fetch = fetcher.fetch({
+            info: parsePlayerArgs(args),
+            dir: targetDir,
+            isProtected: isRegistered,
+            onPercent: (p) => { if (!job.stopped) { item.percent = p; onChange() } }, // progress is not worth a disk write
+          })
+          return (await job.fetch.done).ok ? 0 : 1
         },
       })
     } catch (err) {
@@ -130,25 +154,31 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
       pump()
       return
     }
-    active = { item, session }
+    job.session = session
+    active = job
     emit()
-    session.done.then((r) => {
+    session.done.then(async (r) => {
+      // the fetch decides the outcome; it may still be cleaning up when ani-cli is already gone
+      const fetched = job.fetch ? await job.fetch.done : null
       active = null
+      // quitting: what is on disk keeps saying "downloading", so the restart rules apply
+      if (disposed && !fetched?.ok) return
       const wasDownloading = item.status === 'downloading'
       if (wasDownloading) {
-        if (r.ok) {
-          const found = findEpisodeFile(targetDir, item.episode)
-          if (found) {
-            db.items.push({ id: uuid(), title: item.title, episode: item.episode, path: found, size: fs.statSync(found).size, downloadedAt: now(), ...(item.mode ? { mode: item.mode } : {}) })
-            save()
+        if (fetched?.ok) {
+          try {
+            register(item, fetched.path)
             item.status = 'done'
             item.percent = 100
-          } else {
+          } catch (err) {
+            // the finished file stays where it is
+            console.warn('downloads: registering the finished download failed', err?.message)
             item.status = 'error'
-            item.error = 'file-not-found'
+            item.error = 'unknown'
           }
         } else {
-          const error = notFound ? 'not-found' : (r.error ?? 'unknown')
+          // no fetch: ani-cli failed, or ended without ever handing over a link
+          const error = fetched ? fetched.error : r.ok ? 'file-not-found' : notFound ? 'not-found' : (r.error ?? 'unknown')
           if (!scheduleRetry(item, error)) {
             item.status = 'error'
             item.error = error
@@ -167,12 +197,16 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     if (next) start(next)
   }
 
-  const isDownloaded = (title, episode) => db.items.some((e) => e.title === title && e.episode === episode && fs.existsSync(e.path))
+  const isDownloaded = (title, episode) => {
+    const key = titleKey(title)
+    return db.items.some((e) => e.episode === episode && titleKey(e.title) === key && fs.existsSync(e.path))
+  }
 
   function enqueue({ title, aniCliTitle, episodes, dir, auto = false }) {
     for (const ep of episodes) {
       const episode = String(ep)
-      const existing = queue.find((i) => i.aniCliTitle === aniCliTitle && i.episode === episode && !['done', 'cancelled'].includes(i.status))
+      const key = titleKey(aniCliTitle)
+      const existing = queue.find((i) => i.episode === episode && titleKey(i.aniCliTitle) === key && !['done', 'cancelled'].includes(i.status))
       if (existing) {
         // asking again for a stopped episode means "try again", never a second copy; an episode the
         // user paused stays paused when only the auto-downloader asks
@@ -201,7 +235,7 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     if (!item) return
     if (item.status === 'downloading' && active?.item === item) {
       item.status = 'paused'
-      active.session.kill()
+      stop(active)
     } else if (item.status === 'queued') {
       item.status = 'paused'
     }
@@ -224,7 +258,9 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
     queue = queue.filter((i) => i !== item)
     if (active?.item === item) {
       item.status = 'cancelled'
-      active.session.kill()
+      stop(active)
+    } else {
+      removeLeftover(item)
     }
     emit()
   }
@@ -235,7 +271,11 @@ export function createDownloads({ file, aniCli, onChange = () => {}, onFinished 
   armRetryTimer() // a retryAt that passed while the app was closed fires right away
 
   return {
-    dispose() { disposed = true; if (retryTimer != null) { clearTimer(retryTimer); retryTimer = null } },
+    dispose() {
+      disposed = true
+      if (retryTimer != null) { clearTimer(retryTimer); retryTimer = null }
+      if (active) stop(active) // no ffmpeg may outlive the app
+    },
     // After the computer wakes up, timers may have slept through retryAt.
     rearm: armRetryTimer,
     enqueue, retryFailed, pause, resume, cancel, queueItems,

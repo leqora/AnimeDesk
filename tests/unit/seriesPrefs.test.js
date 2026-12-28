@@ -299,3 +299,34 @@ describe('seriesPrefs hideFiller', () => {
     expect(out.series).toEqual({ a: { hideFiller: true } })
   })
 })
+
+describe('series prefs stored under typographic title keys', () => {
+  const canon = { quality: '720', subOffset: { sub: 1 }, reveal: { episodes: ['1'] }, autoDownload: { after: 3, pending: true } }
+  const curly = { quality: '1080', mode: 'dub', subOffset: { sub: 2, dub: 3 }, hideFiller: true, metaOff: true, aniListSync: false,
+    reveal: { all: true, episodes: ['1', '2'] }, autoDownload: { after: 7, next: { episode: 9, airingAt: 100 } } }
+  const merged = { quality: '720', mode: 'dub', subOffset: { sub: 1, dub: 3 }, hideFiller: true, metaOff: true, aniListSync: false,
+    reveal: { all: true, episodes: ['1', '2'] }, autoDownload: { after: 7, next: { episode: 9, airingAt: 100 } } }
+  const orders = [[["x's", canon], ['x’s', curly]], [['x’s', curly], ["x's", canon]]]
+  it('are readable after load and import without rewriting the file', () => {
+    const raw = { version: 1, series: { 'x’s': { mode: 'dub' } } }
+    fs.writeFileSync(file, JSON.stringify(raw))
+    const before = fs.readFileSync(file, 'utf8')
+    expect(createSeriesPrefs(file).get("X's").mode).toBe('dub')
+    expect(fs.readFileSync(file, 'utf8')).toBe(before)
+    expect(sanitizeSeriesPrefs(raw).series).toEqual({ "x's": { mode: 'dub' } })
+  })
+  it('keeps a settled auto-download settled: pending only when both records are', () => {
+    const merge = (a, b) => sanitizeSeriesPrefs({ version: 1, series: { "x's": { autoDownload: a }, 'x’s': { autoDownload: b } } }).series["x's"].autoDownload
+    expect(merge({ after: 7 }, { after: 0, pending: true })).toEqual({ after: 7 })
+    expect(merge({ after: 0, pending: true }, { after: 7 })).toEqual({ after: 7 })
+    expect(merge({ after: 0, pending: true }, { after: 2, pending: true })).toEqual({ after: 2, pending: true })
+  })
+  it('merges colliding records on load and on import, in either order', () => {
+    for (const order of orders) {
+      const raw = { version: 1, series: Object.fromEntries(order) }
+      fs.writeFileSync(file, JSON.stringify(raw))
+      expect(createSeriesPrefs(file).snapshot().series).toEqual({ "x's": merged })
+      expect(sanitizeSeriesPrefs(raw).series).toEqual({ "x's": merged })
+    }
+  })
+})

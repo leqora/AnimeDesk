@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ApiContext } from './api.js'
 import { I18nProvider, useT } from './i18n/I18nContext.jsx'
+import { createT } from './i18n/index.js'
 import { TopBar } from './components/TopBar.jsx'
 import { ProfilePage } from './pages/ProfilePage.jsx'
 import { EMPTY_STATS } from '../shared/stats.js'
@@ -22,7 +23,8 @@ import { loadPlayer } from './player/loadPlayer.js'
 import { PlayerReconnecting } from './components/PlayerReconnecting.jsx'
 import { ErrorBoundary } from './components/ErrorBoundary.jsx'
 import { nextEpisodeNumber } from '../shared/player.js'
-import { normalizeTitle } from '../shared/domain.js'
+import { findByTitle } from '../shared/domain.js'
+import { canPlay } from '../shared/health.js'
 import { returnTarget } from './nav/returnTarget.js'
 import { createSound } from './sound.js'
 import { useNavigation, RouteStateContext } from './nav/useNavigation.js'
@@ -490,7 +492,9 @@ export default function App({ api, sound: injectedSound }) {
 
   if (!settings) return bootFailed ? <BootError onRetry={loadSettings} /> : null
   settingsRef.current = settings
-  const ready = health.light === 'green'
+  const ready = canPlay(health)
+  // why the next / previous episode cannot start now; null when it can
+  const blocked = ready ? null : createT(settings.language)(`health.${health.reason}`)
   const updateSettings = async (patch) => setSettings(await api.settings.update(patch))
   const onImported = (next) => {
     setSettings(next)
@@ -531,8 +535,7 @@ export default function App({ api, sound: injectedSound }) {
     const mode = settingsRef.current?.returnAfterEpisode ?? 'origin'
     let libraryEntryId = null
     if (mode === 'episodes') {
-      const key = normalizeTitle(String(title ?? '')).toLowerCase()
-      try { libraryEntryId = ((await api.library.list()) ?? []).find((e) => normalizeTitle(e.aniCliTitle ?? e.title).toLowerCase() === key)?.id ?? null } catch (err) { console.warn('return to episodes: library read failed', err?.message) }
+      try { libraryEntryId = findByTitle((await api.library.list()) ?? [], title)?.id ?? null } catch (err) { console.warn('return to episodes: library read failed', err?.message) }
     }
     const target = returnTarget({ origin, behind: nav.behind, mode, libraryEntryId })
     if (target.kind === 'back') { nav.back(); if (target.tab) nav.setRouteState('tab', target.tab) }
@@ -632,7 +635,7 @@ export default function App({ api, sound: injectedSound }) {
               <ErrorBoundary>
                 <RouteStateContext.Provider value={{ state: nav.entry.state, set: nav.setRouteState }}>
                 {page === 'home' && (
-                  <HomePage ready={ready} settings={settings} onSettings={updateSettings} onOpenWizard={() => setWizardOpen(true)} pendingWatch={pendingWatch} onPendingHandled={() => setPendingWatch(null)} onContinue={continueWatching} onOpenAnime={openAnime} pendingSearch={pendingSearch} onPendingSearchHandled={() => setPendingSearch(null)} onSearch={searchAnime} onEpisodePicked={onEpisodePicked} reopenSearch={reopenSearch} onReopenHandled={() => setReopenSearch(null)} resetSeq={homeResetSeq} />
+                  <HomePage ready={ready} health={health} settings={settings} onSettings={updateSettings} onOpenWizard={() => setWizardOpen(true)} pendingWatch={pendingWatch} onPendingHandled={() => setPendingWatch(null)} onContinue={continueWatching} onOpenAnime={openAnime} pendingSearch={pendingSearch} onPendingSearchHandled={() => setPendingSearch(null)} onSearch={searchAnime} onEpisodePicked={onEpisodePicked} reopenSearch={reopenSearch} onReopenHandled={() => setReopenSearch(null)} resetSeq={homeResetSeq} />
                 )}
                 {page === 'watchlist' && <WatchlistPage ready={ready} onContinue={continueWatching} animeId={animeId} onOpen={openAnime} onBack={closeDetail} onRemoved={onRemoved} onSearch={searchAnime} playerOpen={fullPlayer} />}
                 {page === 'discover' && <DiscoverPage ready={ready} onOpenAnime={openAnime} onSearch={searchAnime} />}
@@ -655,7 +658,7 @@ export default function App({ api, sound: injectedSound }) {
             <Suspense fallback={<PlayerFallback />}>
             <PlayerView
               key={player.playbackId} // PlayerView's per-playback refs/state rely on a remount per playback
-              open={player} settings={settings} fullscreen={fullscreen} onSettings={updateSettings}
+              open={player} blocked={blocked} settings={settings} fullscreen={fullscreen} onSettings={updateSettings}
               initialRate={playerRate} onIdleChange={setPlayerIdle} holdControls={barActive} onRate={(rate) => { if (lastRate.current) lastRate.current.rate = rate }}
               mini={mini} miniCorner={miniCorner} onMiniCorner={setMiniCorner} onMinimize={() => minimize()} onExpand={expand} quietMount={quietMount}
               onClose={(reason) => {

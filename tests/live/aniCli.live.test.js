@@ -31,7 +31,7 @@ it('real ani-cli returns a stream link for One Piece episode 1', async () => {
       getSettings: () => DEFAULT_SETTINGS,
       historyDir: paths.aniCliHistory,
     })
-    expect(await aniCli.selfTest({ timeoutMs: 60000 })).toBe(true)
+    expect(await aniCli.selfTest({ timeoutMs: 90000 })).toBe('ok')
   } finally {
     await server.stop()
   }

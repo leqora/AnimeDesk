@@ -30,16 +30,36 @@ describe('Semaphore', () => {
 })
 
 describe('ReadyNotice', () => {
-  it('renders nothing when ready', () => {
-    const { container } = renderUi(<ReadyNotice ready onOpenWizard={() => {}} />)
+  const notice = (health, props = {}, lang) => renderUi(<ReadyNotice health={health} onOpenWizard={() => {}} onRecheck={() => {}} {...props} />, lang ? { lang } : undefined)
+  it.each([
+    [{ reason: 'ok' }], [{ reason: 'checking' }], [{ reason: 'source-slow' }], [{ reason: 'updating', waiting: true }],
+  ])('renders nothing while playing is possible (%o)', (health) => {
+    const { container } = notice(health)
     expect(hasNoContent(container)).toBe(true)
   })
-  it('explains the block and opens the wizard', () => {
+  it('explains missing components and opens the wizard', () => {
     const onOpen = vi.fn()
-    renderUi(<ReadyNotice ready={false} onOpenWizard={onOpen} />)
+    notice({ reason: 'missing-tools' }, { onOpenWizard: onOpen })
     expect(screen.getByRole('alert')).toHaveTextContent('Potrebno je instalirati komponente da bi se nastavilo')
     fireEvent.click(screen.getByRole('button', { name: 'Otvori instalaciju' }))
     expect(onOpen).toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Proveri ponovo' })).not.toBeInTheDocument()
+  })
+  it.each([
+    ['offline', 'Nema internet konekcije'],
+    ['source-down', 'Izvor trenutno ne radi'],
+  ])('names the %s state and checks again', (reason, text) => {
+    const onRecheck = vi.fn()
+    notice({ reason }, { onRecheck })
+    expect(screen.getByRole('alert')).toHaveTextContent(text)
+    fireEvent.click(screen.getByRole('button', { name: 'Proveri ponovo' }))
+    expect(onRecheck).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: 'Otvori instalaciju' })).not.toBeInTheDocument()
+  })
+  it('shows an update without a button', () => {
+    notice({ reason: 'updating' })
+    expect(screen.getByRole('alert')).toHaveTextContent('Ažuriranje')
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
   })
 })
 

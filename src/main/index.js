@@ -21,6 +21,7 @@ import { createPositions } from './positions.js'
 import { connectPositionEvents } from './positionEvents.js'
 import { createWatchService } from './watchService.js'
 import { createDownloads } from './downloads.js'
+import { createEpisodeFetcher } from './episodeFetcher.js'
 import { createAniList } from './anilist.js'
 import { createEpisodeMeta } from './episodeMeta.js'
 import { createEpisodeLists } from './episodeLists.js'
@@ -261,6 +262,7 @@ async function main() {
   const watch = createWatchService({ mpvExtraArgs, skipsFor: skipLookup, aniCli, player, internalPlayer, positions, library: { recordWatched: (p) => tracker.recordWatched(p, 'auto') }, settings, notify: sendAndWatch, seriesPrefs, celebrations, getTotalEpisodes: totalEpisodes, episodeLists })
   const downloads = createDownloads({
     file: paths.downloads, aniCli,
+    fetcher: createEpisodeFetcher({ streams, ffmpegPath: () => toolManager.toolPaths().ffmpeg }),
     onChange: () => send(EVENTS.downloads, downloads.queueItems()),
     onFinished: ({ title, episode, status }) => {
       const windowFocused = Boolean(win && !win.isDestroyed() && win.isFocused() && win.isVisible())
@@ -353,7 +355,7 @@ async function main() {
   health.run({ optimistic: true }).then(() => health.dailyUpdate({ enabled: settings.get().autoUpdateTools, now: new Date().toISOString() }))
     .then(() => health.whenIdle())
     .then(() => { if (settings.get().mpvModernUi) return toolManager.installOptional() })
-  setInterval(() => { if (health.get().reason === 'source-down') health.run() }, SIX_HOURS)
+  setInterval(() => { if (['source-down', 'source-slow'].includes(health.get().reason)) health.run() }, SIX_HOURS)
 
   app.on('window-all-closed', () => { if (!shouldHideOnClose({ closeToTray: settings.get().closeToTray, quitting })) app.quit() })
   app.on('before-quit', () => { quitting = true; airingWatcher.stop(); autoDownloader.stop(); aniListSync.stop(); sequels.stop(); recommendations.stop(); schedule.stop(); discover.stop(); dataBackup.stop(); aniListAuth.dispose(); downloads.dispose(); tray?.destroy(); stopPositionEvents(); watch.dispose(); server.stop(); streams.stop() })

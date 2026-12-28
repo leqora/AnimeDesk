@@ -6,6 +6,7 @@ import { createBridgeServer } from '../../src/main/bridgeServer.js'
 import { createAniCliBridge } from '../../src/main/aniCliBridge.js'
 import { DEFAULT_SETTINGS } from '../../src/main/settings.js'
 import { createDownloads } from '../../src/main/downloads.js'
+import { createEpisodeFetcher } from '../../src/main/episodeFetcher.js'
 import { BASH, describeBash } from '../helpers/bash.js'
 
 const SRC_BRIDGES = path.resolve('resources/bridges')
@@ -100,7 +101,18 @@ describeBash('AniCliBridge with fake ani-cli', () => {
       baseEnv: { ...process.env, FAKE_ANIME_TITLE: title },
     })
     const dir = path.join(tmp, 'Moji anime')
-    const downloads = createDownloads({ file: path.join(tmp, 'downloads.json'), aniCli: tricky })
+    // only ffmpeg and the proxy are faked: the link travels through ani-cli and the player bridge
+    const fetcher = createEpisodeFetcher({
+      streams: { register: () => ({ id: 'r', playlistUrl: 'http://local/playlist', subtitleUrl: null }), stats: () => ({ failed: 0 }), unregister: () => {} },
+      ffmpegPath: () => 'ffmpeg',
+      fetchImpl: async () => new Response('#EXTM3U\n#EXTINF:4,\na\n', { headers: { 'content-type': 'application/vnd.apple.mpegurl' } }),
+      runImpl: (cmd, args, { onLine }) => {
+        fs.writeFileSync(args.at(-1), 'video')
+        onLine('time=00:00:04.00')
+        return { done: Promise.resolve({ code: 0, stderr: '' }), kill: () => {} }
+      },
+    })
+    const downloads = createDownloads({ file: path.join(tmp, 'downloads.json'), aniCli: tricky, fetcher })
     downloads.enqueue({ title, aniCliTitle: title, episodes: ['1'], dir })
     const end = Date.now() + 15000
     while (!['done', 'error'].includes(downloads.queueItems()[0].status) && Date.now() < end) await new Promise((r) => setTimeout(r, 100))
@@ -110,7 +122,7 @@ describeBash('AniCliBridge with fake ani-cli', () => {
     expect(entry.path.startsWith(path.join(dir, 'Re Zero Fate'))).toBe(true)
   })
   it('selfTest passes when a link is printed', async () => {
-    expect(await bridge.selfTest()).toBe(true)
+    expect(await bridge.selfTest()).toBe('ok')
   })
   it('throws tools-missing when ani-cli is not installed', () => {
     const b = createAniCliBridge({ toolManager: { toolPaths: () => ({ bash: BASH, aniCli: null, gitRoot: null }) }, server, bridges: BRIDGES, getSettings: () => DEFAULT_SETTINGS, historyDir: tmp })

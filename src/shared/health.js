@@ -2,6 +2,13 @@
 export const HEALTH_TOOLS = ['bash', 'ani-cli']
 export const HEALTH_MAX_AGE_MS = 72 * 60 * 60 * 1000
 
+// Whether playing may be started: a slow source, or an update still waiting for sessions to end, does not block.
+export function canPlay(health) {
+  if (!health) return false
+  if (health.reason === 'updating') return health.waiting === true
+  return ['ok', 'checking', 'source-slow'].includes(health.reason)
+}
+
 export function toolFingerprint(versionOf) {
   const out = {}
   for (const id of HEALTH_TOOLS) out[id] = versionOf(id) ?? null
