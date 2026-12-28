@@ -30,12 +30,18 @@ describe('aniCliBridge helpers', () => {
   })
   it('parses player args from ani-cli', () => {
     const p = parsePlayerArgs(['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'])
-    expect(p).toEqual({ mpvArgs: ['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'], title: 'Re:Zero', episode: '12.5', url: 'https://v.m3u8', referrer: 'https://r', subUrl: null })
+    expect(p).toEqual({ mpvArgs: ['--referrer=https://r', '--force-media-title=Re:Zero Episode 12.5', 'https://v.m3u8'], title: 'Re:Zero', episode: '12.5', url: 'https://v.m3u8', referrer: 'https://r', subUrl: null, audioUrl: null, origin: null })
   })
   it('extracts referrer and subtitle url from the player args', () => {
     const args = ['--referrer=https://ref.example/', '--sub-file=https://cdn.example/subs/a.vtt', '--force-media-title=Show Episode 3', 'https://cdn.example/1080/index.m3u8']
-    expect(parsePlayerArgs(args)).toEqual({ mpvArgs: args, title: 'Show', episode: '3', url: 'https://cdn.example/1080/index.m3u8', referrer: 'https://ref.example/', subUrl: 'https://cdn.example/subs/a.vtt' })
+    expect(parsePlayerArgs(args)).toEqual({ mpvArgs: args, title: 'Show', episode: '3', url: 'https://cdn.example/1080/index.m3u8', referrer: 'https://ref.example/', subUrl: 'https://cdn.example/subs/a.vtt', audioUrl: null, origin: null })
     expect(parsePlayerArgs(['--force-media-title=X Episode 1', 'https://v'])).toMatchObject({ referrer: null, subUrl: null })
+  })
+  it('extracts the separate audio url and the Origin header from the player args', () => {
+    const args = ['--http-header-fields=Origin: https://host.example', '--audio-file=https://cdn.example/audio/index.m3u8', '--force-media-title=Show Episode 3', 'https://cdn.example/video/index.m3u8']
+    expect(parsePlayerArgs(args)).toMatchObject({ origin: 'https://host.example', audioUrl: 'https://cdn.example/audio/index.m3u8', url: 'https://cdn.example/video/index.m3u8', mpvArgs: args })
+    expect(parsePlayerArgs(['--http-header-fields=X-A: 1,origin:https://o.example', 'https://v']).origin).toBe('https://o.example')
+    expect(parsePlayerArgs(['--http-header-fields=X-A: 1', 'https://v']).origin).toBeNull()
   })
   it('builds env with a single PATH key and MSYS paths', () => {
     const env = buildEnv({

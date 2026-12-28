@@ -53,7 +53,9 @@ export function parsePlayerArgs(args) {
   const full = opt('force-media-title') ?? ''
   const m = /^(.*) Episode (\S+)$/.exec(full)
   const url = [...args].reverse().find((a) => !a.startsWith('--')) ?? null
-  return { mpvArgs: args, title: m ? m[1] : full, episode: m ? m[2] : null, url, referrer: opt('referrer'), subUrl: opt('sub-file') }
+  // ani-cli 5.2: the CDN wants an Origin header and the audio may be a playlist of its own
+  const origin = (opt('http-header-fields') ?? '').split(',').map((h) => /^\s*origin:\s*(\S+)/i.exec(h)?.[1]).find(Boolean) ?? null
+  return { mpvArgs: args, title: m ? m[1] : full, episode: m ? m[2] : null, url, referrer: opt('referrer'), subUrl: opt('sub-file'), audioUrl: opt('audio-file'), origin }
 }
 
 export function buildEnv({ baseEnv, tools, bridges, server, sessionId, player, downloadDir, settings, historyDir, quality = null, mode = null }) {

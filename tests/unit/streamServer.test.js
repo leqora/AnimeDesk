@@ -1,9 +1,9 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import http from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createStreamServer, rewritePlaylist, DEFAULT_USER_AGENT, decodeSubtitleBytes } from '../../src/main/streamServer.js'
+import { createStreamServer, rewritePlaylist, abortableSleep, DEFAULT_USER_AGENT, decodeSubtitleBytes } from '../../src/main/streamServer.js'
 
 let upstream, upBase, seen, streams
 const routes = {}
@@ -349,5 +349,197 @@ describe('streamServer upstream resilience', () => {
       expect(res.status).toBe(200)
       expect(await res.text()).toBe('hello')
     } finally { await slow.stop() }
+  })
+})
+
+const M3U8 = { 'Content-Type': 'application/vnd.apple.mpegurl' }
+const locals = (text) => text.split('\n').filter((l) => l.startsWith('http://127.0.0.1'))
+
+describe('streamServer separate audio', () => {
+  const video = () => '#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nv0.jpg\n#EXT-X-ENDLIST\n'
+  const audio = () => '#EXTM3U\n#EXTINF:10,\na0.jpeg\n#EXT-X-ENDLIST\n'
+  const reg = (over = {}) => streams.register({ url: `${upBase}/v/index.m3u8`, origin: 'https://host.example', audioUrl: `${upBase}/a/index.m3u8`, ...over })
+
+  it('serves a synthetic master that pairs the video playlist with the audio one', async () => {
+    routes['/v/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(video())
+    routes['/a/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(audio())
+    routes['/a/a0.jpeg'] = (req, res) => res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end(Buffer.from([0x47, 9]))
+    const r = reg()
+    expect(r.playlistUrl).toMatch(/\/master$/)
+    const base = r.playlistUrl.replace(/\/master$/, '')
+    const res = await fetch(r.playlistUrl)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('content-type')).toBe('application/vnd.apple.mpegurl')
+    expect(res.headers.get('access-control-allow-origin')).toBe('*')
+    const text = await res.text()
+    expect(text).toBe(`#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",DEFAULT=YES,AUTOSELECT=YES,URI="${base}/r/0"\n#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="a"\n${base}/playlist`)
+    const inner = await (await fetch(`${base}/r/0`)).text()
+    const seg = await fetch(locals(inner)[0])
+    expect([...new Uint8Array(await seg.arrayBuffer())]).toEqual([0x47, 9])
+    expect(seg.headers.get('content-type')).toBe('image/jpeg')
+    expect(seen.at(-1).headers.origin).toBe('https://host.example')
+  })
+  it('keeps /playlist and its body as before without audio', async () => {
+    routes['/v/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(video())
+    const r = reg({ audioUrl: null })
+    expect(r.playlistUrl).toMatch(/\/playlist$/)
+    const base = r.playlistUrl.replace(/\/playlist$/, '')
+    expect(await (await fetch(r.playlistUrl)).text()).toBe(video().replace('v0.jpg', `${base}/r/0`))
+  })
+  it('adds the audio group to an upstream master instead of wrapping it', async () => {
+    routes['/v/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhi.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO="own"\nlo.m3u8\n')
+    const r = reg()
+    const base = r.playlistUrl.replace(/\/master$/, '')
+    const lines = (await (await fetch(r.playlistUrl)).text()).split('\n')
+    const media = lines.filter((l) => l.startsWith('#EXT-X-MEDIA:'))
+    expect(media).toHaveLength(1)
+    expect(media[0]).toMatch(/^#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",DEFAULT=YES,AUTOSELECT=YES,URI="http:\/\/127\.0\.0\.1:\d+\/s\/[^"]+\/r\/\d+"$/)
+    expect(lines.filter((l) => l.startsWith('#EXT-X-STREAM-INF:'))).toEqual(['#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="a"', '#EXT-X-STREAM-INF:BANDWIDTH=2,AUDIO="own"'])
+    expect(lines.filter((l) => l.startsWith(`${base}/r/`))).toHaveLength(2)
+    expect(lines).not.toContain(`${base}/playlist`)
+  })
+  it('lets an explicit origin win over the referrer and still rejects a malformed referrer', async () => {
+    routes['/v/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(video())
+    const r = reg({ audioUrl: null, referrer: 'https://ref.example/x' })
+    await (await fetch(r.playlistUrl)).text()
+    expect(seen[0].headers.referer).toBe('https://ref.example/x')
+    expect(seen[0].headers.origin).toBe('https://host.example')
+    expect(() => streams.register({ url: `${upBase}/v/index.m3u8`, referrer: 'not a url', origin: 'https://host.example' })).toThrow()
+  })
+  it('pipes a /playlist answer that is video instead of reading it', async () => {
+    const bytes = Buffer.from([0, 0xff, 0xfe, 0x80, 1])
+    routes['/v/movie'] = (req, res) => res.writeHead(200, { 'Content-Type': 'video/mp4', 'Content-Length': bytes.length }).end(bytes)
+    const r = streams.register({ url: `${upBase}/v/movie` })
+    const res = await fetch(r.playlistUrl)
+    expect(res.headers.get('content-length')).toBe('5')
+    expect(Buffer.from(await res.arrayBuffer())).toEqual(bytes)
+  })
+  it('still rewrites a playlist labelled video/x-mpegurl', async () => {
+    routes['/v/index.m3u8'] = (req, res) => res.writeHead(200, { 'Content-Type': 'video/x-mpegurl' }).end(video())
+    const text = await (await fetch(reg({ audioUrl: null }).playlistUrl)).text()
+    expect(locals(text)).toHaveLength(1)
+  })
+})
+
+describe('streamServer rate limits and preview', () => {
+  let waits, proxy
+  beforeEach(async () => {
+    waits = []
+    proxy = createStreamServer({ sleep: async (ms) => { waits.push(ms) } })
+    await proxy.start()
+  })
+  afterEach(() => proxy.stop())
+  const playlist = () => `#EXTM3U\n#EXTINF:10,\n${upBase}/seg/a.jpg\n#EXT-X-ENDLIST\n`
+  const open = async (over = {}, path = 'playlistUrl') => {
+    routes['/p/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(playlist())
+    const reg = proxy.register({ url: `${upBase}/p/index.m3u8`, ...over })
+    return { reg, segment: locals(await (await fetch(reg[path])).text())[0] }
+  }
+  const limited = (times, headers = {}) => {
+    const hits = { n: 0 }
+    routes['/seg/a.jpg'] = (req, res) => (++hits.n <= times ? res.writeHead(429, headers).end() : res.writeHead(200, { 'Content-Type': 'image/jpeg' }).end('ok'))
+    return hits
+  }
+
+  it.each([[{}, 1000], [{ 'Retry-After': '3' }, 3000], [{ 'Retry-After': '30' }, 5000], [{ 'Retry-After': 'soon' }, 1000]])('player waits out one 429 (%o)', async (headers, ms) => {
+    const hits = limited(1, headers)
+    const { reg, segment } = await open()
+    const res = await fetch(segment)
+    expect(res.status).toBe(200)
+    expect(await res.text()).toBe('ok')
+    expect(hits.n).toBe(2)
+    expect(waits).toEqual([ms])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 0 })
+  })
+  it('player answers 503 when the 429 persists, and counts the failure', async () => {
+    const hits = limited(99)
+    const { reg, segment } = await open()
+    const res = await fetch(segment)
+    expect(res.status).toBe(503)
+    expect(res.headers.get('access-control-allow-origin')).toBe('*')
+    expect(hits.n).toBe(2)
+    expect(waits).toEqual([1000])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 1 })
+  })
+  it('download makes up to 6 attempts with growing waits', async () => {
+    const hits = limited(99)
+    const { reg, segment } = await open({ patience: 'download' })
+    expect((await fetch(segment)).status).toBe(503)
+    expect(hits.n).toBe(6)
+    expect(waits).toEqual([1000, 2000, 4000, 8000, 15000])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 1 })
+  })
+  it('download prefers a larger Retry-After, capped at 15 s', async () => {
+    limited(2, { 'Retry-After': '3' })
+    const first = await open({ patience: 'download' })
+    expect((await fetch(first.segment)).status).toBe(200)
+    expect(waits).toEqual([3000, 3000])
+    waits.length = 0
+    limited(1, { 'Retry-After': '60' })
+    expect((await fetch((await open({ patience: 'download' })).segment)).status).toBe(200)
+    expect(waits).toEqual([15000])
+  })
+  it('counts other error answers on segments too', async () => {
+    routes['/seg/a.jpg'] = (req, res) => res.writeHead(404).end()
+    const { reg, segment } = await open()
+    expect((await fetch(segment)).status).toBe(404)
+    expect(proxy.stats(reg.id)).toEqual({ failed: 1 })
+    expect(proxy.stats('gone')).toEqual({ failed: 0 })
+  })
+  it('makes no further request when the client aborts during the wait', async () => {
+    let waiting, signalSeen
+    const waited = new Promise((ok) => { waiting = ok })
+    const slow = createStreamServer({ sleep: (ms, signal) => new Promise((ok) => { signalSeen = signal; signal.addEventListener('abort', ok, { once: true }); waiting() }) })
+    await slow.start()
+    try {
+      const hits = limited(99)
+      routes['/p/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(playlist())
+      const reg = slow.register({ url: `${upBase}/p/index.m3u8`, patience: 'download' })
+      const segment = locals(await (await fetch(reg.playlistUrl)).text())[0]
+      const ac = new AbortController()
+      const pending = fetch(segment, { signal: ac.signal }).catch(() => 'aborted')
+      await waited
+      ac.abort()
+      expect(await pending).toBe('aborted')
+      await new Promise((r) => setTimeout(r, 100))
+      expect(signalSeen.aborted).toBe(true)
+      expect(hits.n).toBe(1)
+      expect(slow.stats(reg.id)).toEqual({ failed: 0 })
+    } finally { await slow.stop() }
+  })
+  it('abortableSleep clears its timer on abort', async () => {
+    vi.useFakeTimers()
+    try {
+      const ac = new AbortController()
+      const p = abortableSleep(15000, ac.signal)
+      expect(vi.getTimerCount()).toBe(1)
+      ac.abort()
+      await p
+      expect(vi.getTimerCount()).toBe(0)
+      await abortableSleep(15000, ac.signal)
+      expect(vi.getTimerCount()).toBe(0)
+    } finally { vi.useRealTimers() }
+  })
+  it('preview rewrites segments to /p/ and passes 429 through after one request', async () => {
+    const hits = limited(99)
+    const { reg, segment } = await open({ audioUrl: `${upBase}/a/index.m3u8` }, 'previewUrl')
+    expect(reg.previewUrl).toMatch(/\/preview$/)
+    expect(segment).toMatch(/\/p\/\d+$/)
+    expect((await fetch(segment)).status).toBe(429)
+    expect(hits.n).toBe(1)
+    expect(waits).toEqual([])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 0 })
+    expect(seen.some((s) => s.url.startsWith('/a/'))).toBe(false)
+  })
+  it('preview of an upstream master drops audio and keeps variants under /p/', async () => {
+    routes['/m.m3u8'] = (req, res) => res.writeHead(200, M3U8).end('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="x",NAME="x",URI="au.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO="x",RESOLUTION=2x2\nv.m3u8\n')
+    routes['/v.m3u8'] = (req, res) => res.writeHead(200, M3U8).end('#EXTM3U\n#EXTINF:4,\n0.jpg\n')
+    const reg = proxy.register({ url: `${upBase}/m.m3u8` })
+    const text = await (await fetch(reg.previewUrl)).text()
+    expect(text).not.toContain('AUDIO')
+    expect(text).toContain('#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=2x2')
+    const variant = locals(text)[0]
+    expect(variant).toMatch(/\/p\/\d+$/)
+    expect(locals(await (await fetch(variant)).text())[0]).toMatch(/\/p\/\d+$/)
   })
 })
