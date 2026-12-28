@@ -21,6 +21,7 @@ import { createPositions } from './positions.js'
 import { connectPositionEvents } from './positionEvents.js'
 import { createWatchService } from './watchService.js'
 import { createDownloads } from './downloads.js'
+import { createEpisodeFetcher } from './episodeFetcher.js'
 import { createAniList } from './anilist.js'
 import { createEpisodeMeta } from './episodeMeta.js'
 import { createEpisodeLists } from './episodeLists.js'
@@ -261,6 +262,7 @@ async function main() {
   const watch = createWatchService({ mpvExtraArgs, skipsFor: skipLookup, aniCli, player, internalPlayer, positions, library: { recordWatched: (p) => tracker.recordWatched(p, 'auto') }, settings, notify: sendAndWatch, seriesPrefs, celebrations, getTotalEpisodes: totalEpisodes, episodeLists })
   const downloads = createDownloads({
     file: paths.downloads, aniCli,
+    fetcher: createEpisodeFetcher({ streams, ffmpegPath: () => toolManager.toolPaths().ffmpeg }),
     onChange: () => send(EVENTS.downloads, downloads.queueItems()),
     onFinished: ({ title, episode, status }) => {
       const windowFocused = Boolean(win && !win.isDestroyed() && win.isFocused() && win.isVisible())

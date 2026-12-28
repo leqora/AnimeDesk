@@ -24,7 +24,7 @@ describe('constants', () => {
     expect(SOURCE_LAG_MS).toBe(20 * MIN)
     expect(MAX_PER_CHECK).toBe(3)
     expect(GIVE_UP_MS).toBe(3 * 24 * H)
-    expect(RETRYABLE_ERRORS).toEqual(['episode-not-released', 'no-sources', 'blocked', 'unknown'])
+    expect(RETRYABLE_ERRORS).toEqual(['episode-not-released', 'no-sources', 'blocked', 'unknown', 'incomplete'])
   })
 })
 

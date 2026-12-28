@@ -673,3 +673,44 @@ describe('streamServer entry playlists, preview and binary answers', () => {
     expect(locals(await (await fetch(variant)).text())[0]).toMatch(/\/r\/\d+$/)
   })
 })
+
+describe('streamServer broken segment bodies', () => {
+  const half = (cut) => (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'video/mp2t', 'Content-Length': '10' })
+    res.write('abc', () => { if (cut) setTimeout(() => res.destroy(), 20) })
+  }
+  async function segment(cut) {
+    routes['/p/index.m3u8'] = (req, res) => res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }).end('#EXTM3U\n#EXTINF:4,\n0.ts\n')
+    routes['/p/0.ts'] = half(cut)
+    const reg = streams.register({ url: `${upBase}/p/index.m3u8`, referrer: 'https://ref.example/', patience: 'download' })
+    const url = (await (await fetch(reg.playlistUrl)).text()).split('\n').find((l) => l.startsWith('http://127.0.0.1'))
+    return { reg, url }
+  }
+  it('counts a segment whose body breaks mid-stream', async () => {
+    const { reg, url } = await segment(true)
+    await expect(fetch(url).then((r) => r.arrayBuffer())).rejects.toThrow()
+    expect(streams.stats(reg.id).failed).toBe(1)
+  })
+  it('does not count a segment our own client gave up on', async () => {
+    const { reg, url } = await segment(false)
+    const ac = new AbortController()
+    const res = await fetch(url, { signal: ac.signal })
+    ac.abort()
+    await expect(res.arrayBuffer()).rejects.toThrow()
+    await new Promise((r) => setTimeout(r, 50))
+    expect(streams.stats(reg.id).failed).toBe(0)
+  })
+})
+
+// ffmpeg 9 reports "Error during demuxing: I/O error" at the end of a complete episode after a chunked playlist
+describe('streamServer playlist length', () => {
+  it('sends Content-Length with every playlist, rewritten or built', async () => {
+    routes['/p/index.m3u8'] = (req, res) => res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' }).end(media())
+    const reg = streams.register({ url: `${upBase}/p/index.m3u8`, referrer: 'https://ref.example/', audioUrl: `${upBase}/p/index.m3u8` })
+    for (const url of [reg.playlistUrl, reg.playlistUrl.replace(/master$/, 'playlist')]) {
+      const res = await fetch(url)
+      const body = await res.arrayBuffer()
+      expect(res.headers.get('content-length')).toBe(String(body.byteLength))
+    }
+  })
+})
