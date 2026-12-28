@@ -9,9 +9,10 @@ import { EpisodePicker } from '../components/EpisodePicker.jsx'
 import { Icon } from '../components/Icon.jsx'
 import { animeLineTitle, findByTitle, titleKey } from '../../shared/domain.js'
 
+const SLOW_SOURCE_MS = 8000
 const byNumber = (a, b) => Number(a) - Number(b)
 
-export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingWatch, onPendingHandled, pendingSearch = null, onPendingSearchHandled = () => {}, onFocusChange = () => {}, embedded = false, onEpisodePicked = () => {}, reopenSearch = null, onReopenHandled = () => {}, resetSeq = 0 }) {
+export function SearchPage({ ready, health = null, settings, onSettings, onOpenWizard, pendingWatch, onPendingHandled, pendingSearch = null, onPendingSearchHandled = () => {}, onFocusChange = () => {}, embedded = false, onEpisodePicked = () => {}, reopenSearch = null, onReopenHandled = () => {}, resetSeq = 0 }) {
   const api = useApi()
   const t = useT()
   const [query, setQuery] = useState('')
@@ -61,6 +62,14 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
   // startedMode: the sub/dub the running session was started with (ani-cli reads it only at start)
   const live = useRef({ listSession: null, playingSession: null, phase: 'idle', ignore: new Set(), lastEpisode: null, startedMode: null, startSeq: 0, abandoned: new Set(), pendingStart: null, earlyEnds: new Map(), resetCount: 0, pendingPlay: false })
   useEffect(() => { live.current.phase = phase }, [phase])
+  // A search or an episode that takes long says so, instead of looking stuck.
+  const [slow, setSlow] = useState(false)
+  const [lookup, setLookup] = useState(0) // a new lookup while still busy gets its own clock
+  useEffect(() => {
+    if (phase !== 'busy') return undefined
+    const id = setTimeout(() => setSlow(true), SLOW_SOURCE_MS)
+    return () => { clearTimeout(id); setSlow(false) }
+  }, [phase, lookup])
   // Stay focused between the anime and episode menus (and during a sub/dub restart) so the home sections do not flash back.
   // A "no dub" error for the chosen series also stays on top, so "Play subtitled" is not pushed below the home sections.
   const errorFocus = phase === 'idle' && error?.error === 'no-dub' && anime != null
@@ -167,6 +176,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
     setTitleMissing(false)
     setReopening(false) // only the reopen effect turns this on again, after its start()
     setPhase('busy')
+    setLookup((n) => n + 1)
     api.watch.start(params)
       .then((r) => {
         const l = live.current
@@ -297,6 +307,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
     setAnime(title)
     setMenu(null)
     setPhase('busy')
+    setLookup((n) => n + 1)
     // The session was started with prefs resolved for the search text; saved prefs of the picked series need a fresh start.
     const p = await api.seriesPrefs.get(title).catch(() => null)
     if (live.current.resetCount !== resets) return // Home reset meanwhile; it already cancelled the list
@@ -348,7 +359,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
           <p className="page__sub muted">{t('search.subtitle')}</p>
         </header>
       )}
-      <ReadyNotice ready={ready} onOpenWizard={onOpenWizard} />
+      <ReadyNotice health={health} onOpenWizard={onOpenWizard} onRecheck={() => api.health.recheck()} />
       {(!focused || errorFocus) && (
         <form className="search-bar" onSubmit={submit}>
           <input id="search-input" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={t('search.placeholder')} aria-label={t('search.placeholder')} />
@@ -367,6 +378,7 @@ export function SearchPage({ ready, settings, onSettings, onOpenWizard, pendingW
         </div>
       )}
       {phase === 'busy' && !cachedView && <p className="muted">{t('search.searching')}</p>}
+      {phase === 'busy' && !cachedView && slow && <p className="muted" role="status">{t('search.slowSource')}</p>}
       {phase === 'playing' && playing && <p>{t('search.playing', { title: playing.title, episode: playing.episode })}</p>}
 
       {phase === 'anime' && menu && (

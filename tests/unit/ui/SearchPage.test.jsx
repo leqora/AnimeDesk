@@ -33,12 +33,62 @@ describe('SearchPage', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
   it('is blocked until components are ready', () => {
-    const p = props({ ready: false })
+    const p = props({ ready: false, health: { reason: 'missing-tools' } })
     renderUi(<SearchPage {...p} />)
     expect(screen.getByRole('button', { name: 'Traži' })).toBeDisabled()
     expect(screen.getByRole('alert')).toHaveTextContent('Potrebno je instalirati komponente')
     fireEvent.click(screen.getByRole('button', { name: 'Otvori instalaciju' }))
     expect(p.onOpenWizard).toHaveBeenCalled()
+  })
+
+  it('checks the source again from the notice', () => {
+    const { api } = renderUi(<SearchPage {...props({ ready: false, health: { reason: 'source-down' } })} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Proveri ponovo' }))
+    expect(api.health.recheck).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['sr', 'Naziv animea…', 'Traži', 'Izvor je spor, može da potraje do minut.'],
+    ['en', 'Anime title…', 'Search', 'The source is slow, this can take up to a minute.'],
+  ])('says the source is slow after 8 s of searching, until the session ends (%s)', async (lang, label, button, text) => {
+    vi.useFakeTimers()
+    try {
+      const { api, handlers } = withEvents()
+      renderUi(<SearchPage {...props()} />, { api, lang })
+      fireEvent.change(screen.getByLabelText(label), { target: { value: 'show' } })
+      fireEvent.click(screen.getByRole('button', { name: button }))
+      await flushPromises()
+      act(() => vi.advanceTimersByTime(7999))
+      expect(screen.queryByText(text)).not.toBeInTheDocument()
+      act(() => vi.advanceTimersByTime(1))
+      expect(screen.getByText(text)).toBeInTheDocument()
+      act(() => handlers.end({ sessionId: 's1', result: { ok: false, error: 'no-sources', stderr: '' } }))
+      expect(screen.queryByText(text)).not.toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives a second lookup started while still searching its own 8 s', async () => {
+    vi.useFakeTimers()
+    try {
+      const { api } = withEvents()
+      const text = 'Izvor je spor, može da potraje do minut.'
+      const { rerender } = renderUi(<SearchPage {...props()} />, { api })
+      fireEvent.change(screen.getByLabelText('Naziv animea…'), { target: { value: 'show' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Traži' }))
+      await flushPromises()
+      act(() => vi.advanceTimersByTime(7000))
+      rerender(<SearchPage {...props()} pendingWatch={{ query: 'Other', anime: 'Other', episode: '2' }} />)
+      await flushPromises()
+      expect(api.watch.start).toHaveBeenCalledTimes(2)
+      act(() => vi.advanceTimersByTime(7000))
+      expect(screen.queryByText(text)).not.toBeInTheDocument()
+      act(() => vi.advanceTimersByTime(1000))
+      expect(screen.getByText(text)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('walks search → anime → episode → watch', async () => {

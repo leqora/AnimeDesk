@@ -43,6 +43,7 @@
   "search.addToWatchlist": "Dodaj u watchlist",
   "search.cancel": "Otkaži",
   "search.searching": "Pretraga…",
+  "search.slowSource": "Izvor je spor, može da potraje do minut.",
   "search.refreshing": "Osvežavam listu epizoda…",
   "search.titlePending": "Tražim naslov…",
   "search.titleUnknown": "„{query}”",
