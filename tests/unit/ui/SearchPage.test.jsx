@@ -69,6 +69,28 @@ describe('SearchPage', () => {
     }
   })
 
+  it('gives a second lookup started while still searching its own 8 s', async () => {
+    vi.useFakeTimers()
+    try {
+      const { api } = withEvents()
+      const text = 'Izvor je spor, može da potraje do minut.'
+      const { rerender } = renderUi(<SearchPage {...props()} />, { api })
+      fireEvent.change(screen.getByLabelText('Naziv animea…'), { target: { value: 'show' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Traži' }))
+      await flushPromises()
+      act(() => vi.advanceTimersByTime(7000))
+      rerender(<SearchPage {...props()} pendingWatch={{ query: 'Other', anime: 'Other', episode: '2' }} />)
+      await flushPromises()
+      expect(api.watch.start).toHaveBeenCalledTimes(2)
+      act(() => vi.advanceTimersByTime(7000))
+      expect(screen.queryByText(text)).not.toBeInTheDocument()
+      act(() => vi.advanceTimersByTime(1000))
+      expect(screen.getByText(text)).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('walks search → anime → episode → watch', async () => {
     const { api, handlers } = withEvents()
     renderUi(<SearchPage {...props()} />, { api })
