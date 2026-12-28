@@ -153,6 +153,9 @@ describe('activeSessions', () => {
 
 describe('autoAnswer with typographic titles', () => {
   const ask = (lines, anime) => autoAnswer('Select anime: ', lines, { anime })
+  it('ignores the episode-count suffix of a menu line', () => {
+    expect(ask(['1 Other', '2 Fake Anime (12 episodes)'], 'Fake Anime')).toBe('2 Fake Anime (12 episodes)')
+  })
   it('finds the typographic line for a straight title', () => {
     expect(ask(['1 Other', '2 Journey’s End'], "Journey's End")).toBe('2 Journey’s End')
   })

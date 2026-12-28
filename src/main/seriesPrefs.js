@@ -57,9 +57,12 @@ function mergeRecords(first, second) {
   const b = sanitizeRecord(second)
   let autoDownload = a.autoDownload ?? b.autoDownload
   if (a.autoDownload && b.autoDownload) {
-    // `next` and `pending` describe one schedule, so they are taken together
-    const { next, pending } = a.autoDownload.next || a.autoDownload.pending ? a.autoDownload : b.autoDownload
-    autoDownload = { after: Math.max(a.autoDownload.after, b.autoDownload.after), next, pending }
+    // pending raises `after` to the aired count later, which would skip episodes a settled record still owes
+    autoDownload = {
+      after: Math.max(a.autoDownload.after, b.autoDownload.after),
+      next: a.autoDownload.next ?? b.autoDownload.next,
+      pending: a.autoDownload.pending === true && b.autoDownload.pending === true,
+    }
   }
   return sanitizeRecord({
     ...b,
