@@ -4,7 +4,7 @@ import { EVENTS } from '../../src/shared/channels.js'
 
 function setup({ resume = null, seriesPrefs } = {}) {
   const streams = {
-    register: vi.fn(() => ({ id: 'p1', playlistUrl: 'http://127.0.0.1:9/s/t/p1/playlist', subtitleUrl: 'http://127.0.0.1:9/s/t/p1/sub' })),
+    register: vi.fn(() => ({ id: 'p1', playlistUrl: 'http://127.0.0.1:9/s/t/p1/playlist', previewUrl: 'http://127.0.0.1:9/s/t/p1/preview', subtitleUrl: 'http://127.0.0.1:9/s/t/p1/sub' })),
     registerFile: vi.fn(() => ({ id: 'f1', fileUrl: 'http://127.0.0.1:9/s/t/f1/file' })),
     unregister: vi.fn(),
   }
@@ -29,12 +29,17 @@ describe('internalPlayer', () => {
     player.play({ ...info, mode: undefined })
     expect(events[0][1]).toMatchObject({ mode: 'sub', subOffset: 0.5 })
   })
+  it('registers the separate audio url and the explicit origin', () => {
+    const { streams, player } = setup()
+    player.play({ ...info, audioUrl: 'https://cdn/audio.m3u8', origin: 'https://host' })
+    expect(streams.register).toHaveBeenCalledWith({ url: 'https://cdn/x.m3u8', referrer: 'https://ref/', origin: 'https://host', subUrl: 'https://cdn/a.vtt', audioUrl: 'https://cdn/audio.m3u8' })
+  })
   it('opens the renderer player and resolves when it closes', async () => {
     const { streams, positions, events, player } = setup({ resume: { position: 600, duration: 1400 } })
     const onProgress = vi.fn()
     const done = player.play(info, { onProgress })
     expect(streams.register).toHaveBeenCalledWith({ url: 'https://cdn/x.m3u8', referrer: 'https://ref/', subUrl: 'https://cdn/a.vtt' })
-    expect(events[0]).toEqual([EVENTS.playerOpen, { playbackId: 'p1', title: 'Show', episode: '3', kind: 'hls', src: 'http://127.0.0.1:9/s/t/p1/playlist', subtitleUrl: 'http://127.0.0.1:9/s/t/p1/sub', resumeAt: 600, autoResume: false, qualityFallback: null, totalEpisodes: 12, mode: 'sub', subOffset: 0 }])
+    expect(events[0]).toEqual([EVENTS.playerOpen, { playbackId: 'p1', title: 'Show', episode: '3', kind: 'hls', src: 'http://127.0.0.1:9/s/t/p1/playlist', previewSrc: 'http://127.0.0.1:9/s/t/p1/preview', subtitleUrl: 'http://127.0.0.1:9/s/t/p1/sub', resumeAt: 600, autoResume: false, qualityFallback: null, totalEpisodes: 12, mode: 'sub', subOffset: 0 }])
     expect(player.isActive()).toBe(true)
     player.progress({ playbackId: 'p1', position: 300, duration: 1400, maxPercent: 21 })
     expect(onProgress).toHaveBeenLastCalledWith({ position: 300, duration: 1400, maxPercent: 21 })
@@ -94,7 +99,7 @@ describe('internalPlayer', () => {
     const done = player.play({ file: 'D:\\A\\Show Episode 1.mp4', title: 'Show', episode: null, mpvArgs: [] })
     expect(streams.registerFile).toHaveBeenCalledWith('D:\\A\\Show Episode 1.mp4')
     expect(positions.get).not.toHaveBeenCalled()
-    expect(events[0][1]).toMatchObject({ kind: 'file', src: 'http://127.0.0.1:9/s/t/f1/file', subtitleUrl: null, resumeAt: null })
+    expect(events[0][1]).toMatchObject({ kind: 'file', src: 'http://127.0.0.1:9/s/t/f1/file', previewSrc: 'http://127.0.0.1:9/s/t/f1/file', subtitleUrl: null, resumeAt: null })
     player.closed({ playbackId: 'f1', maxPercent: 10, position: 100, duration: 1400, reason: 'back' })
     await done
     expect(positions.save).not.toHaveBeenCalled()

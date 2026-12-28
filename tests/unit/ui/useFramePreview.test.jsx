@@ -96,6 +96,13 @@ describe('useFramePreview', () => {
     expect(host.current.querySelectorAll('video').length).toBe(1)
   })
 
+  it('loads the preview playlist instead of the main one', () => {
+    const open = { ...hlsOpen, previewSrc: 'http://127.0.0.1:1/preview' }
+    const { result } = setup({ open })
+    hoverAt(result, 30)
+    expect(FakeHls.last.loadSource).toHaveBeenCalledWith(open.previewSrc)
+  })
+
   it('debounces to the last position', () => {
     const { result } = setup()
     act(() => result.current.hover(10))

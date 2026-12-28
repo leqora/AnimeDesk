@@ -21,7 +21,7 @@ export function createInternalPlayer({ streams, notify, positions, getTotalEpiso
   function play(info, { onProgress = null } = {}) {
     if (active) stop()
     const local = Boolean(info.file)
-    const reg = local ? streams.registerFile(info.file) : streams.register({ url: info.url, referrer: info.referrer, subUrl: info.subUrl })
+    const reg = local ? streams.registerFile(info.file) : streams.register({ url: info.url, referrer: info.referrer, origin: info.origin, subUrl: info.subUrl, audioUrl: info.audioUrl })
     // A recovery carries its own position (it may be under the 10 s floor watchService applies when saving) and must not ask again;
     // the quality notice was already shown for this episode, so it is not repeated.
     const saved = info.resume || info.episode == null ? null : positions.get(info.title, info.episode)
@@ -32,7 +32,7 @@ export function createInternalPlayer({ streams, notify, positions, getTotalEpiso
       active = { playbackId: reg.id, resolve, title: info.title, episode: info.episode, maxPercent: 0, position: 0, duration: 0, onProgress }
       notify(EVENTS.playerOpen, {
         playbackId: reg.id, title: info.title, episode: info.episode, kind: local ? 'file' : 'hls',
-        src: local ? reg.fileUrl : reg.playlistUrl, subtitleUrl: reg.subtitleUrl ?? null,
+        src: local ? reg.fileUrl : reg.playlistUrl, previewSrc: local ? reg.fileUrl : reg.previewUrl, subtitleUrl: reg.subtitleUrl ?? null,
         resumeAt: info.resume ? info.resume.at : saved?.position ?? null, autoResume: Boolean(info.resume),
         qualityFallback: info.resume ? null : info.qualityFallback ?? null, totalEpisodes: getTotalEpisodes(info.title),
         mode, subOffset,

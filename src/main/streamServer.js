@@ -33,6 +33,40 @@ export function rewritePlaylist(text, baseUrl, toLocal) {
   }).join('\n')
 }
 
+const audioRendition = (uri) => `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",DEFAULT=YES,AUTOSELECT=YES,URI="${uri}"`
+
+// An upstream master keeps its own levels; every level without an audio group gets ours.
+function addAudio(text, uri) {
+  const lines = text.split('\n').map((l) => (l.startsWith('#EXT-X-STREAM-INF:') && !/[:,]AUDIO=/.test(l) ? `${l.trimEnd()},AUDIO="a"` : l))
+  lines.splice(lines.findIndex((l) => l.includes('#EXTM3U')) + 1, 0, audioRendition(uri))
+  return lines.join('\n')
+}
+
+// The frame preview only draws video, so it is never told about audio renditions.
+function dropAudio(text) {
+  return text.split(/\r?\n/)
+    .filter((l) => !(l.startsWith('#EXT-X-MEDIA:') && /[:,]TYPE=AUDIO(,|$)/.test(l)))
+    .map((l) => (l.startsWith('#EXT-X-STREAM-INF:') ? l.replace(/AUDIO="[^"]*",?/, '').replace(/,\s*$/, '') : l))
+    .join('\n')
+}
+
+// How long to wait after a 429 before attempt number `tried + 1`.
+function retryDelay(download, tried, header) {
+  const asked = /^\s*\d+\s*$/.test(header ?? '') ? Number(header) : null
+  if (!download) return Math.min(asked ?? 1, 5) * 1000
+  return Math.min(Math.max(DOWNLOAD_WAITS[tried - 1], asked ?? 0), 15) * 1000
+}
+const DOWNLOAD_WAITS = [1, 2, 4, 8, 15] // seconds
+
+export function abortableSleep(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve() }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
 // pipeline destroys the read stream on client abort and swallows read errors (no fd leak, no uncaught 'error').
 function sendFile(res, file, range) {
   pipeline(fs.createReadStream(file, range), res, () => {})
@@ -40,18 +74,18 @@ function sendFile(res, file, range) {
 
 const looksLikePlaylist = (type, url) => /mpegurl/i.test(type) || /\.m3u8(\?|$)/i.test(url)
 
-export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER_AGENT, headerTimeoutMs = 20000 } = {}) {
+export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER_AGENT, headerTimeoutMs = 20000, sleep = abortableSleep } = {}) {
   const token = crypto.randomBytes(16).toString('hex')
   const playbacks = new Map()
   let server = null
   let port = 0
   const base = (id) => `http://127.0.0.1:${port}/s/${token}/${id}`
 
-  function allow(pb, id, url) {
+  function allow(pb, id, url, route = 'r') {
     if (!/^https?:\/\//i.test(url)) return null
     let n = pb.index.get(url)
     if (n == null) { n = pb.urls.push(url) - 1; pb.index.set(url, n) }
-    return `${base(id)}/r/${n}`
+    return `${base(id)}/${route}/${n}`
   }
 
   // ani-cli downloads soft subs next to the video ("<same name>.vtt"); a hand-added .srt works too (the in-app player gets /sub).
@@ -94,10 +128,13 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     return req.method === 'HEAD' ? res.end() : sendFile(res, file, { start, end })
   }
 
-  function register({ url, referrer = null, subUrl = null }) {
+  // patience: how long segments wait out a CDN rate limit ('player' gives up fast, 'download' insists).
+  function register({ url, referrer = null, origin = null, subUrl = null, audioUrl = null, patience = 'player' }) {
     const id = crypto.randomUUID()
-    playbacks.set(id, { playlist: url, sub: subUrl, referrer, origin: referrer ? new URL(referrer).origin : null, urls: [], index: new Map() })
-    return { id, playlistUrl: `${base(id)}/playlist`, subtitleUrl: subUrl ? `${base(id)}/sub` : null }
+    const fromReferrer = referrer ? new URL(referrer).origin : null
+    const audio = /^https?:\/\//i.test(audioUrl ?? '') ? audioUrl : null
+    playbacks.set(id, { playlist: url, sub: subUrl, audio, patience, referrer, origin: origin ?? fromReferrer, failed: 0, urls: [], index: new Map() })
+    return { id, playlistUrl: `${base(id)}/${audio ? 'master' : 'playlist'}`, previewUrl: `${base(id)}/preview`, subtitleUrl: subUrl ? `${base(id)}/sub` : null }
   }
 
   // Deadline for the response headers only: a long segment body may keep streaming past it.
@@ -119,18 +156,36 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     const ac = new AbortController()
     res.on('close', () => ac.abort())
     const headers = { 'User-Agent': userAgent, 'Accept-Encoding': 'identity' }
-    if (pb.referrer) { headers.Referer = pb.referrer; headers.Origin = pb.origin }
+    if (pb.referrer) headers.Referer = pb.referrer
+    if (pb.origin) headers.Origin = pb.origin
     if (req.headers.range) headers.Range = req.headers.range
     // Segments get one more try (CDN hiccups); playlists and subtitles are re-requested by hls.js itself.
-    const attempts = kind === 'r' ? 2 : 1
+    // Rate limits are waited out for /r/ only: the frame preview (/p/) must not add to them.
+    const segment = kind === 'r' || kind === 'p'
+    const entry = kind === 'playlist' || kind === 'master' || kind === 'preview'
+    const download = pb.patience === 'download'
+    const maxLimited = kind !== 'r' ? 1 : download ? DOWNLOAD_WAITS.length + 1 : 2
+    const countFailure = () => { if (kind === 'r') pb.failed++ }
+    const drop = async (r) => { try { await r.body?.cancel() } catch { /* already closed */ } }
+    let errorsLeft = segment ? 2 : 1
+    let limited = 0
     let up = null
     let failure = 'network'
-    for (let i = 0; i < attempts && !ac.signal.aborted; i++) {
+    while (!ac.signal.aborted) {
       const r = await fetchUpstream(url, headers, ac.signal)
-      if (r.up && (r.up.status < 500 || i === attempts - 1)) { up = r.up; break }
-      if (r.up) { try { await r.up.body?.cancel() } catch { /* already closed */ } } else failure = r.error
+      if (r.up?.status === 429 && ++limited < maxLimited) {
+        await drop(r.up)
+        await sleep(retryDelay(download, limited, r.up.headers.get('retry-after')), ac.signal)
+        continue
+      }
+      if (!r.up) failure = r.error
+      if (--errorsLeft <= 0 || (r.up && r.up.status < 500)) { up = r.up ?? null; break }
+      if (r.up) await drop(r.up)
     }
+    // the client is gone: there is nobody to answer
+    if (ac.signal.aborted) return
     if (!up) {
+      countFailure()
       if (!res.headersSent) res.writeHead(failure === 'timeout' ? 504 : 502, CORS).end()
       return
     }
@@ -138,14 +193,19 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     try {
       if (kind === 'sub') {
         // an error page from the source is not "unsupported format": pass its status through
-        if (up.status >= 400) { try { await up.body?.cancel() } catch { /* already closed */ } return res.writeHead(up.status, CORS).end() }
+        if (up.status >= 400) { await drop(up); return res.writeHead(up.status, CORS).end() }
         return sendSubtitle(req, res, up.status, await up.text())
       }
-      if (kind === 'playlist' || looksLikePlaylist(type, url)) {
+      if (up.status >= 400) countFailure()
+      // hls.js never retries a 4xx, but it does retry a 503
+      if (kind === 'r' && up.status === 429) { await drop(up); return res.writeHead(503, CORS).end() }
+      // some CDNs label playlists video/x-mpegurl; any other video/* answer is media and stays binary
+      const media = entry && /^video\//i.test(type) && !/mpegurl/i.test(type)
+      if (!media && (entry || looksLikePlaylist(type, url))) {
         const text = await up.text()
         if (text.trimStart().startsWith('#EXTM3U')) {
           return res.writeHead(up.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' })
-            .end(rewritePlaylist(text, up.url || url, (u) => allow(pb, id, u)))
+            .end(playlistBody(pb, id, kind, text, up.url || url))
         }
         return res.writeHead(up.status, { ...CORS, 'Content-Type': type || 'application/octet-stream' }).end(text)
       }
@@ -155,9 +215,19 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       if (req.method === 'HEAD' || !up.body) return res.end()
       Readable.fromWeb(up.body).on('error', () => res.destroy()).pipe(res)
     } catch {
-      if (!res.headersSent) res.writeHead(502, CORS).end()
+      if (!res.headersSent) { countFailure(); res.writeHead(502, CORS).end() }
       else res.destroy()
     }
+  }
+
+  function playlistBody(pb, id, kind, text, baseUrl) {
+    const preview = kind === 'preview' || kind === 'p'
+    const rewrite = () => rewritePlaylist(preview ? dropAudio(text) : text, baseUrl, (u) => allow(pb, id, u, preview ? 'p' : 'r'))
+    if (kind !== 'master') return rewrite()
+    const audio = () => allow(pb, id, pb.audio)
+    if (text.includes('#EXT-X-STREAM-INF:')) return addAudio(rewrite(), audio())
+    // a plain media playlist: wrap it in a master that pairs it with the audio one
+    return ['#EXTM3U', audioRendition(audio()), '#EXT-X-STREAM-INF:BANDWIDTH=5000000,AUDIO="a"', `${base(id)}/playlist`].join('\n')
   }
 
   function tokenOk(given) {
@@ -167,7 +237,7 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
   }
 
   function handle(req, res) {
-    const m = /^\/s\/([0-9a-f]{32})\/([0-9a-f-]{36})\/(playlist|sub|file|r\/(\d+))$/.exec(new URL(req.url, 'http://local').pathname)
+    const m = /^\/s\/([0-9a-f]{32})\/([0-9a-f-]{36})\/(playlist|master|preview|sub|file|([rp])\/(\d+))$/.exec(new URL(req.url, 'http://local').pathname)
     if (!m) return res.writeHead(404, CORS).end()
     if (!tokenOk(m[1])) return res.writeHead(403, CORS).end()
     if (req.method === 'OPTIONS') return res.writeHead(204, { ...CORS, 'Access-Control-Allow-Headers': 'Range' }).end()
@@ -182,8 +252,10 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     if (m[3] === 'file') return res.writeHead(404, CORS).end()
     if (m[3] === 'playlist') return proxy(req, res, pb, m[2], pb.playlist, 'playlist')
     if (m[3] === 'sub') return pb.sub ? proxy(req, res, pb, m[2], pb.sub, 'sub') : res.writeHead(404, CORS).end()
-    const url = pb.urls[Number(m[4])]
-    return url ? proxy(req, res, pb, m[2], url, 'r') : res.writeHead(404, CORS).end()
+    if (m[3] === 'master') return pb.audio ? proxy(req, res, pb, m[2], pb.playlist, 'master') : res.writeHead(404, CORS).end()
+    if (m[3] === 'preview') return proxy(req, res, pb, m[2], pb.playlist, 'preview')
+    const url = pb.urls[Number(m[5])]
+    return url ? proxy(req, res, pb, m[2], url, m[4]) : res.writeHead(404, CORS).end()
   }
 
   return {
@@ -195,6 +267,7 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     stop: () => new Promise((resolve) => { if (!server) return resolve(); server.closeAllConnections?.(); server.close(() => resolve()) }),
     register,
     registerFile,
+    stats: (id) => ({ failed: playbacks.get(id)?.failed ?? 0 }),
     unregister: (id) => { playbacks.delete(id) },
   }
 }
