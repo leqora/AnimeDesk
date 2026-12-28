@@ -27,7 +27,7 @@ Windows desktop aplikacija (Electron + React) koja je grafički interfejs za ori
 
 ```bash
 npm run dev        # pokretanje u razvoju
-npm test           # vitest (unit + integration), ~3130 testova
+npm test           # vitest (unit + integration), ~3300 testova
 npm run test:e2e   # build + Playwright smoke (izolovan userData preko ANIMEDESK_USER_DATA)
 npm run test:live  # pravi ani-cli self-test (internet)
 npm run dist       # instaler u dist/ (bez objave)
@@ -82,10 +82,11 @@ npm run release    # objava (vidi gore)
 
 ## Uživo provera i ručna provera build-a (radi Claude)
 
-- Instalirana verzija: `%LOCALAPPDATA%\Programs\AnimeDesk\AnimeDesk.exe`; build grane: `npm run build` pa `electron .`. Oba se pokreću kroz Playwright `_electron` sa izolovanim profilom (`ANIMEDESK_USER_DATA` u scratchpad-u, junction `tools` na pravi `%APPDATA%\AnimeDesk\tools`, `settings.lastSeenVersion` = prethodna verzija da se vidi „Ažurirano na X”). Pomoćne skripte (driver na 127.0.0.1:9555, `q.sh`, `h.js`, `h2.js`, `setupNNN.mjs`) su u scratchpad-u poslednje sesije — putanja u `docs/STATUS.md` → SLEDEĆE.
+- Instalirana verzija: `%LOCALAPPDATA%\Programs\AnimeDesk\AnimeDesk.exe`; build grane: `npm run build` pa `electron .`. Oba se pokreću kroz Playwright `_electron` sa izolovanim profilom (`ANIMEDESK_USER_DATA` u scratchpad-u, junction `tools` na pravi `%APPDATA%\AnimeDesk\tools`, `settings.lastSeenVersion` = prethodna verzija da se vidi „Ažurirano na X”). Pomoćne skripte (driver na 127.0.0.1:9555, `q.sh`, `setup.mjs`…) su trajno u `C:\Users\Nikola\Desktop\Projekti\_ref\animedesk-live-check` (README unutra); scratchpad se briše, zato nove korisne skripte dodati tamo.
 - Pravila: prozor van ekrana (`setBounds({ x: -4000 })`), bez pravih OS klikova (samo Playwright `win.mouse`/`win.keyboard`, koji daju prave Chromium događaje), pun ekran samo lažnim `setFullScreen`; pre „Gledaj” čuvar koji utišava svaki `<video>`; ne pokretati `AnimeDesk.exe --version`; ako korisnik ima staru verziju — tiho ažuriranje kroz izolovan profil, ne ručna instalacija; snimke stvarno pogledati (hover/fokus, Tab, 1280/1000/800 px).
 - Pravi profil `%APPDATA%\AnimeDesk` snimiti pre i posle (sha256 fajlova na vrhu); smeju da se promene samo `health.json`, `settings.json`, `airing-notified.json`, `DIPS`/`DIPS-wal` i GPU keševi korisnikove pokrenute aplikacije; porediti 20 s posle izlaska.
 - Brisanje: prvo ukloniti junction (`cmd /c rmdir`), pa profil/worktree (`rm -rf "${S:?}/${p:?}"`); isto važi za `node_modules` junction u worktree-ima pre `git worktree remove`.
 - jsdom testovi (`FakeHls`) ne vide ponašanje pravog hls.js — zato je ručna provera na pravom strimu obavezna za sve u plejeru. Primer iz 0.23.0: `stopLoad()` pre `MANIFEST_PARSED` prekida i učitavanje manifesta (`ERR_ABORTED`), pa instanca zauvek ostaje bez nivoa. Dijagnoza bez izmene koda: CDP sesija (`win.context().newCDPSession(win)`) → `DOMDebugger.getEventListeners` na `<video>` (sa `objectGroup` + `Debugger.enable`) → `[[Scopes]]` handler-a → objekat sa `.hls` → `streamController.state`, `levelController._levels`; zahteve prema `127.0.0.1` beležiti kroz `win.on('request'|'requestfailed')` i `performance.getEntriesByType('resource')`.
 - Podešavanja menjati kroz UI aplikacije ili pre otvaranja ekrana (`settings.update` + `win.reload()`): direktan `window.animedesk.settings.update` ne menja React stanje već otvorenog plejera.
 - Zamke skripti: Git Bash briše `\` u heredoc-u kroz `q.sh` (u regexima `[0-9]` i razmak umesto `\d`/`\s`); u telu poslatom driveru `document` postoji samo unutar `win.evaluate`; dugme „Nazad” u plejeru ima tekst „ Nazad” (`^ ?Nazad$`); red epizode ima tekst „Epizoda 13025 min” (broj + trajanje).
+- ani-cli se kod korisnika ažurira sam, pa izvor i argumenti plejera mogu da se promene bez našeg izdanja (5.2: miruro, `--audio-file`, ASS, 30–48 s, 429). Na početku svake uživo provere pogledati verziju u `tools/manifest.json` i `gh release list -R pystardust/ani-cli`; kad se promeni, prvo snimiti stvarne argumente (`ANI_CLI_PLAYER` = skripta sa `mpv` u imenu koja ih upiše u fajl). ani-cli vraća 0 i za odsečeno preuzimanje — uvek proveriti trajanje `ffprobe`-om.
