@@ -30,7 +30,8 @@ export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, on
 
   const emit = () => {
     db.queue = queue.filter((i) => !['done', 'cancelled'].includes(i.status))
-    save()
+    // a full disk must not stop the queue
+    try { save() } catch (err) { console.warn('downloads: saving the queue failed', err?.message) }
     armRetryTimer()
     onChange()
   }
@@ -77,6 +78,30 @@ export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, on
   }
   const isRegistered = (file) => db.items.some((e) => samePath(e.path, file))
 
+  function register(item, filePath) {
+    if (isRegistered(filePath)) return
+    const before = db.items
+    db.items = [...before, { id: uuid(), title: item.title, episode: item.episode, path: filePath, size: fs.statSync(filePath).size, downloadedAt: now(), ...(item.mode ? { mode: item.mode } : {}) }]
+    try { save() } catch (err) { db.items = before; throw err }
+  }
+
+  const targetDirOf = (item) => path.join(item.dir, safeDirName(item.title))
+
+  // A download that is not running can still have left its unfinished file (app quit, crash).
+  function removeLeftover(item) {
+    const dir = targetDirOf(item)
+    if (active && targetDirOf(active.item) === dir && active.item.episode === item.episode) return
+    const suffix = ` Episode ${item.episode}.part.mp4`
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        const file = path.join(dir, name)
+        if (name.endsWith(suffix) && !isRegistered(file)) fs.rmSync(file, { force: true })
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') console.warn('downloads: removing the unfinished file failed', err?.message)
+    }
+  }
+
   function stop(job) {
     job.stopped = true
     job.fetch?.kill()
@@ -84,7 +109,7 @@ export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, on
   }
 
   function start(item) {
-    const targetDir = path.join(item.dir, safeDirName(item.title))
+    const targetDir = targetDirOf(item)
     item.status = 'downloading'
     item.percent = 0
     item.error = null
@@ -141,12 +166,16 @@ export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, on
       const wasDownloading = item.status === 'downloading'
       if (wasDownloading) {
         if (fetched?.ok) {
-          if (!isRegistered(fetched.path)) {
-            db.items.push({ id: uuid(), title: item.title, episode: item.episode, path: fetched.path, size: fs.statSync(fetched.path).size, downloadedAt: now(), ...(item.mode ? { mode: item.mode } : {}) })
-            save()
+          try {
+            register(item, fetched.path)
+            item.status = 'done'
+            item.percent = 100
+          } catch (err) {
+            // the finished file stays where it is
+            console.warn('downloads: registering the finished download failed', err?.message)
+            item.status = 'error'
+            item.error = 'unknown'
           }
-          item.status = 'done'
-          item.percent = 100
         } else {
           // no fetch: ani-cli failed, or ended without ever handing over a link
           const error = fetched ? fetched.error : r.ok ? 'file-not-found' : notFound ? 'not-found' : (r.error ?? 'unknown')
@@ -230,6 +259,8 @@ export function createDownloads({ file, aniCli, fetcher, onChange = () => {}, on
     if (active?.item === item) {
       item.status = 'cancelled'
       stop(active)
+    } else {
+      removeLeftover(item)
     }
     emit()
   }

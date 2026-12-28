@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createDownloads as createRealDownloads } from '../../src/main/downloads.js'
 
 let base, sessions, aniCli, dl, changes, fetches, fetcher
+const realWrite = fs.writeFileSync
 // Every queue in this file gets the fake fetcher unless a test brings its own.
 const createDownloads = (opts) => createRealDownloads({ fetcher, ...opts })
 function fakeFetcher() {
@@ -579,5 +580,51 @@ describe('downloads fetching through the proxy', () => {
     await flush()
     expect(dl.listDownloaded()).toHaveLength(1)
     expect(fs.existsSync(entry.path)).toBe(true)
+  })
+})
+
+describe('downloads bookkeeping failures', () => {
+  afterEach(() => vi.restoreAllMocks())
+  const add = () => dl.enqueue({ title: 'Show', aniCliTitle: 'Show', episodes: ['1', '2'], dir: base })
+  const finishFirst = async () => {
+    const played = sessions[0].play()
+    fetches[0].succeed()
+    await played
+  }
+  it.each([
+    ['statSync', () => { const real = fs.statSync; vi.spyOn(fs, 'statSync').mockImplementation((p, o) => { if (String(p).endsWith('Episode 1.mp4')) throw new Error('EPERM'); return real(p, o) }) }],
+    ['saving', () => { vi.spyOn(fs, 'writeFileSync').mockImplementation((p, ...rest) => { if (String(p).includes('downloads.json')) throw new Error('ENOSPC'); return realWrite(p, ...rest) }) }],
+  ])('ends the item as an error when %s throws, keeps the file and goes on', async (_, breakIt) => {
+    const onFinished = vi.fn()
+    dl = createDownloads({ file: path.join(base, 'downloads.json'), aniCli, onFinished })
+    add()
+    await finishFirst()
+    breakIt()
+    sessions[0].end(true)
+    await flush()
+    expect(dl.queueItems().map((i) => [i.status, i.error])).toEqual([['error', 'unknown'], ['downloading', null]])
+    expect(dl.listDownloaded()).toEqual([])
+    expect(onFinished).toHaveBeenCalledWith({ title: 'Show', episode: '1', status: 'error' })
+    expect(fs.existsSync(path.join(base, 'Show', 'Show Episode 1.mp4'))).toBe(true)
+  })
+})
+
+describe('downloads cancelling what is not running', () => {
+  const put = (name) => { const f = path.join(base, 'Show', name); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, 'x'); return f }
+  it('removes the leftover .part of that episode only', () => {
+    dl.enqueue({ title: 'Show', aniCliTitle: 'Show', episodes: ['1', '2'], dir: base })
+    dl.pause(dl.queueItems()[1].id)
+    const part = put('Show Episode 2.part.mp4')
+    const other = put('Show Episode 12.part.mp4')
+    const done = put('Show Episode 2.mp4')
+    dl.cancel(dl.queueItems()[1].id)
+    expect([part, other, done].map((f) => fs.existsSync(f))).toEqual([false, true, true])
+  })
+  it('also works for an item restored after a restart', () => {
+    dl.enqueue({ title: 'Show', aniCliTitle: 'Show', episodes: ['1'], dir: base })
+    const part = put('Show Episode 1.part.mp4')
+    const again = createDownloads({ file: path.join(base, 'downloads.json'), aniCli: fakeAniCli() })
+    again.cancel(again.queueItems()[0].id)
+    expect(fs.existsSync(part)).toBe(false)
   })
 })

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -37,7 +37,7 @@ const runImpl = (cmd, args, { onLine }) => {
   })
   return { done, kill: () => { call.killed = true; resolve({ code: 1, stderr: '', stdout: '', killed: true }) } }
 }
-const make = (extra = {}) => createEpisodeFetcher({ streams, ffmpegPath: () => 'C:/tools/ffmpeg.exe', runImpl, fetchImpl, ...extra })
+const make = (extra = {}) => createEpisodeFetcher({ streams, ffmpegPath: () => 'C:/tools/ffmpeg.exe', runImpl, fetchImpl, sleep: async () => {}, ...extra })
 const go = (over = {}, extra = {}) => make().fetch({ info: { ...info, ...over }, dir, ...extra })
 const files = () => fs.readdirSync(dir).sort()
 
@@ -84,7 +84,7 @@ describe('episodeFetcher', () => {
     ['a non-zero exit', () => { plan.code = 1 }],
     ['a failed proxy request', () => { failed = 1 }],
     ['a demuxing error', () => { plan.stderr = '[in#0] Error during demuxing: I/O error' }],
-    ['a segment that did not open', () => { plan.stderr = '[hls] Failed to open segment 3 of playlist 0' }],
+    ['a skipped segment', () => { plan.stderr = '[hls] Segment 3 of playlist 0 failed too many times, skipping' }],
     ['a short result', () => { plan.lines = ['time=00:01:35.00'] }],
     ['no progress at all', () => { plan.lines = [] }],
     ['an unreadable playlist', () => { delete pages[`${LOCAL}/playlist`] }],
@@ -132,5 +132,79 @@ describe('episodeFetcher', () => {
   })
   it('reports missing ffmpeg', async () => {
     expect(await make({ ffmpegPath: () => null }).fetch({ info, dir }).done).toEqual({ ok: false, error: 'tools-missing', path: null })
+  })
+})
+
+describe('episodeFetcher giving up and trying again', () => {
+  const locked = (code) => Object.assign(new Error(code), { code })
+  afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
+
+  it('accepts a segment that failed to open and was fetched again', async () => {
+    plan.stderr = '[hls] Failed to open segment 3 of playlist 0'
+    expect((await go().done).ok).toBe(true)
+  })
+  it('kills ffmpeg as soon as it skips a segment', async () => {
+    plan.hang = true
+    plan.lines = ['time=00:00:10.00', '[hls @ 0] Segment 3 of playlist 0 failed too many times, skipping']
+    expect(await go().done).toEqual({ ok: false, error: 'incomplete', path: null })
+    expect(runs[0].killed).toBe(true)
+    expect(files()).toEqual([])
+  })
+  it('kills ffmpeg that stays silent or repeats the same time for two minutes', async () => {
+    vi.useFakeTimers()
+    plan.hang = true
+    plan.lines = []
+    let onLine
+    const job = make({ runImpl: (cmd, args, opts) => { onLine = opts.onLine; return runImpl(cmd, args, opts) } }).fetch({ info, dir })
+    await vi.advanceTimersByTimeAsync(0)
+    const step = async (line) => { await vi.advanceTimersByTimeAsync(100000); if (line) onLine(line) }
+    await step('time=00:00:10.00') // progress restarts the clock
+    await step('[http @ 0] Opening a segment') // so does any other message
+    await step('frame=1 time=00:00:10.00') // a status line that stands still does not
+    expect(runs[0].killed).toBe(false)
+    await vi.advanceTimersByTimeAsync(20000)
+    expect(runs[0].killed).toBe(true)
+    expect((await job.done).error).toBe('incomplete')
+    expect(files()).toEqual([])
+  })
+  it('gives each subtitle request its own limit and tries three times', async () => {
+    const limit = vi.spyOn(AbortSignal, 'timeout')
+    const sleep = vi.fn(async () => {})
+    let asked = 0
+    pages[`${LOCAL}/sub`] = () => (++asked < 3 ? new Response('', { status: 503 }) : new Response('WEBVTT\n'))
+    expect((await make({ sleep }).fetch({ info, dir }).done).ok).toBe(true)
+    expect(asked).toBe(3)
+    expect(sleep).toHaveBeenCalledTimes(2)
+    expect(limit.mock.calls).toEqual([[20000], [20000], [20000]])
+    expect(files()).toEqual(['Show Episode 1.mp4', 'Show Episode 1.vtt'])
+  })
+  it('gives the subtitle up after the third try and keeps the episode', async () => {
+    let asked = 0
+    pages[`${LOCAL}/sub`] = () => { asked++; throw new Error('timeout') }
+    expect((await go().done).ok).toBe(true)
+    expect(asked).toBe(3)
+    expect(files()).toEqual(['Show Episode 1.mp4'])
+  })
+  it.each(['EPERM', 'EBUSY', 'EACCES'])('renames again after %s', async (code) => {
+    const real = fs.renameSync
+    let tries = 0
+    vi.spyOn(fs, 'renameSync').mockImplementation((a, b) => { if (++tries < 3) throw locked(code); real(a, b) })
+    expect((await go().done).ok).toBe(true)
+    expect(tries).toBe(3)
+  })
+  it('gives up on a file that stays locked', async () => {
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw locked('EBUSY') })
+    expect((await go().done).error).toBe('incomplete')
+    expect(spy.mock.calls.length).toBeGreaterThan(1)
+    expect(spy.mock.calls.length).toBeLessThan(8)
+    expect(files()).toEqual([])
+  })
+  it('is cancelled when killed while waiting to rename', async () => {
+    const spy = vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw locked('EBUSY') })
+    let job
+    job = make({ sleep: async () => job.kill() }).fetch({ info: { ...info, subUrl: null }, dir })
+    expect(await job.done).toEqual({ ok: false, error: 'cancelled', path: null })
+    expect(spy).toHaveBeenCalledTimes(1)
+    expect(files()).toEqual([])
   })
 })
