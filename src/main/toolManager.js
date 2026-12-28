@@ -83,7 +83,7 @@ export function createToolManager({
   const missing = () => TOOL_IDS.filter((id) => !exePath(id))
   const latest = (id) => http.getJson(`https://api.github.com/repos/${SOURCES[id].repo}/releases/latest`)
 
-  async function install(id, onProgress = () => {}) {
+  async function install(id, onProgress = () => {}, { beforeSwap } = {}) {
     const src = SOURCES[id]
     const { url, name, version, sha256 } = resolveDownload(id, await latest(id))
     const dir = path.join(paths.tools, id)
@@ -114,6 +114,7 @@ export function createToolManager({
       fs.rmSync(staging, { recursive: true, force: true })
       throw err
     }
+    if (beforeSwap) await beforeSwap() // the caller may hold the swap; the staged download is kept meanwhile
     await swapIn(staging, dir)
     exe = path.join(dir, path.relative(staging, exe))
     const m = load()
@@ -163,9 +164,9 @@ export function createToolManager({
     return out
   }
 
-  async function updateAll(ids = AUTO_UPDATE_TOOLS, onProgress = () => {}) {
+  async function updateAll(ids = AUTO_UPDATE_TOOLS, onProgress = () => {}, options) {
     const ids2 = await updatesAvailable(ids)
-    for (const id of ids2) await install(id, onProgress)
+    for (const id of ids2) await install(id, onProgress, options)
     return ids2
   }
 

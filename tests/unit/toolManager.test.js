@@ -166,6 +166,23 @@ describe('toolManager', () => {
     expect(t.status()['ani-cli'].version).toBe('v5.1')
     expect(fs.existsSync(`${path.dirname(oldPath)}.new`)).toBe(false)
   })
+  it('waits for beforeSwap with the download staged and the old version still in place', async () => {
+    await tm.installMissing()
+    const current = tm.toolPaths().aniCli
+    releases['pystardust/ani-cli'].tag_name = 'v5.2'
+    let release
+    const gate = new Promise((r) => { release = r })
+    let reached
+    const atGate = new Promise((r) => { reached = r })
+    const done = tm.updateAll(['ani-cli'], undefined, { beforeSwap: () => { reached(); return gate } })
+    await atGate
+    expect(fs.existsSync(`${path.dirname(current)}.new`)).toBe(true)
+    expect(tm.version('ani-cli')).toBe('v5.1')
+    release()
+    expect(await done).toEqual(['ani-cli'])
+    expect(tm.version('ani-cli')).toBe('v5.2')
+    expect(fs.existsSync(`${path.dirname(current)}.new`)).toBe(false)
+  })
   it('retries a rename that fails once with EBUSY', async () => {
     await tm.installMissing()
     releases['pystardust/ani-cli'].tag_name = 'v5.2'

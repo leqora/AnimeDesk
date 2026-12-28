@@ -61,8 +61,8 @@ describe('healthCheck', () => {
   it('updates ani-cli/yt-dlp and retests when the self-test fails', async () => {
     const { hc, states, toolManager } = setup({ tests: ['failed', 'ok'], updates: ['ani-cli'] })
     expect((await hc.run()).reason).toBe('ok')
-    expect(toolManager.updateAll).toHaveBeenCalledWith(['ani-cli', 'yt-dlp'])
-    expect(states).toEqual(['checking', 'updating', 'ok'])
+    expect(toolManager.updateAll).toHaveBeenCalledWith(['ani-cli', 'yt-dlp'], undefined, { beforeSwap: expect.any(Function) })
+    expect(states).toEqual(['checking', 'updating', 'checking', 'ok'])
   })
   it('is source-down when there is no update or it does not help', async () => {
     expect((await setup({ tests: ['failed'], updates: [] }).hc.run()).reason).toBe('source-down')
@@ -156,7 +156,7 @@ describe('healthCheck', () => {
       const s = setup({ version: (id) => (id === 'ani-cli' ? v : '5.2'), store, now: () => NOW, tests: ['failed', 'ok'], updates: ['ani-cli'] })
       s.toolManager.updateAll.mockImplementation(async () => { v = '4.11'; return ['ani-cli'] })
       await s.hc.run({ optimistic: true })
-      expect(s.states).toEqual(['ok*', 'updating', 'ok'])
+      expect(s.states).toEqual(['ok*', 'updating', 'checking', 'ok'])
       expect(store.write).toHaveBeenCalledWith({ okAt: new Date(NOW).toISOString(), tools: { bash: '5.2', 'ani-cli': '4.11' } })
     })
     it('source-down clears the record', async () => {
@@ -184,7 +184,7 @@ describe('healthCheck', () => {
       const states = s.states
       await s.hc.run({ optimistic: true })
       expect(calls).toEqual(['sleep5000', 'sleep5000', 'sleep5000', 'updateAll'])
-      expect(states).toEqual(['ok*', 'updating', 'updating', 'ok'])
+      expect(states).toEqual(['ok*', 'updating', 'updating', 'checking', 'ok'])
       expect(seen).toEqual(['updating', 'updating', 'updating'])
     })
     it('daily update waits while busy', async () => {
@@ -303,5 +303,169 @@ describe('healthCheck', () => {
       await Promise.all([a, b])
       expect(aniCli.selfTest).toHaveBeenCalledTimes(1)
     })
+  })
+})
+
+describe('healthCheck: who is replacing tools', () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0))
+  const label = (s) => s.reason + (s.waiting ? ':waiting' : '')
+  function rig({ tests = ['failed', 'ok'], busy = false } = {}) {
+    const r = { busy, seen: [], sleeps: [], calls: [], swaps: 0, version: '4.10' }
+    const toolManager = {
+      missing: () => [],
+      version: () => r.version,
+      lastUpdateCheck: () => null,
+      markUpdateCheck() {},
+      // every call stays open until the test finishes it
+      updateAll: (ids, onProgress, opts) => new Promise((resolve) => {
+        r.calls.push({
+          opts,
+          async swap() { await opts?.beforeSwap?.(); r.swaps++ },
+          done: (updated = []) => resolve(updated),
+        })
+      }),
+    }
+    r.hc = createHealthCheck({
+      toolManager, aniCli: { selfTest: async () => tests.shift() ?? 'failed' }, isOnline: async () => true,
+      onState: (s) => r.seen.push(label(s)), isBusy: () => r.busy,
+      sleep: () => new Promise((resolve) => r.sleeps.push(resolve)),
+    })
+    r.wake = async (i = 0) => { r.sleeps.splice(i, 1)[0](); await flush() }
+    r.state = () => label(r.hc.get())
+    return r
+  }
+  const daily = (r) => r.hc.dailyUpdate({ enabled: true, now: '2026-10-01T00:00:00Z' })
+
+  it('reports updating while a daily update that won the lock replaces tools, then waiting again', async () => {
+    const r = rig({ busy: true })
+    const d = daily(r)
+    const h = r.hc.run()
+    await flush()
+    expect(r.state()).toBe('updating:waiting')
+    r.busy = false
+    await r.wake(0) // the daily update wins
+    expect(r.calls.length).toBe(1)
+    expect(r.state()).toBe('updating')
+    r.busy = true
+    await r.wake(0) // the health check polls while tools are being replaced
+    expect(r.state()).toBe('updating')
+    r.version = '4.11'
+    r.calls[0].done(['ani-cli'])
+    await d
+    await flush()
+    expect(r.state()).toBe('updating:waiting')
+    r.busy = false
+    await r.wake(0)
+    expect(r.state()).toBe('updating')
+    r.calls[1].done([])
+    expect((await h).reason).toBe('ok')
+    expect(r.seen).toEqual(['checking', 'updating:waiting', 'updating', 'updating:waiting', 'updating', 'checking', 'ok'])
+  })
+  it('reports updating while a manual update replaces tools during the wait, then waiting again', async () => {
+    const r = rig({ busy: true })
+    const h = r.hc.run()
+    await flush()
+    const manual = r.hc.updateTools({ waitForIdle: false })
+    await flush()
+    expect(r.state()).toBe('updating')
+    await r.wake(0)
+    expect(r.state()).toBe('updating')
+    r.calls[0].done([])
+    await manual
+    expect(r.state()).toBe('updating:waiting')
+    r.busy = false
+    await r.wake(0)
+    r.calls[1].done([])
+    await h
+  })
+  it('shows updating, not waiting, when the check fails while a manual update is already replacing', async () => {
+    const r = rig({ busy: true })
+    const manual = r.hc.updateTools({ waitForIdle: false })
+    await flush()
+    const h = r.hc.run()
+    await flush()
+    expect(r.state()).toBe('updating')
+    r.calls[0].done([])
+    await manual
+    expect(r.state()).toBe('updating:waiting')
+    r.busy = false
+    await r.wake(0)
+    r.calls[1].done([])
+    await h
+  })
+  it('leaves the state alone for a daily update outside a check, even when its swap has to wait', async () => {
+    const r = rig({ tests: ['ok'] })
+    await r.hc.run()
+    const d = daily(r)
+    await flush()
+    r.busy = true
+    const swap = r.calls[0].swap()
+    await flush()
+    r.busy = false
+    await r.wake(0)
+    await swap
+    r.calls[0].done(['ani-cli'])
+    await d
+    expect(r.seen).toEqual(['checking', 'ok'])
+  })
+  it('holds the swap while a session that started after the wait is alive', async () => {
+    const r = rig()
+    const h = r.hc.run()
+    await flush()
+    expect(r.state()).toBe('updating')
+    r.busy = true
+    const swap = r.calls[0].swap()
+    await flush()
+    expect(r.swaps).toBe(0)
+    expect(r.state()).toBe('updating:waiting')
+    await r.wake(0)
+    expect(r.swaps).toBe(0)
+    r.busy = false
+    await r.wake(0)
+    await swap
+    expect(r.swaps).toBe(1)
+    expect(r.state()).toBe('updating')
+    r.version = '4.11'
+    r.calls[0].done(['ani-cli'])
+    expect((await h).reason).toBe('ok')
+    expect(r.seen).toEqual(['checking', 'updating', 'updating:waiting', 'updating', 'checking', 'ok'])
+  })
+  it('does not start updating while a session that started between the wait and the lock is alive', async () => {
+    const r = rig({ busy: true })
+    const h = r.hc.run()
+    await flush()
+    const manual = r.hc.updateTools({ waitForIdle: false }) // holds the lock
+    await flush()
+    r.busy = false
+    await r.wake(0) // the first wait ends; the check now queues for the lock
+    r.busy = true
+    r.calls[0].done([])
+    await manual
+    await flush()
+    expect(r.calls.length).toBe(1)
+    expect(r.state()).toBe('updating:waiting')
+    r.busy = false
+    await r.wake(0)
+    expect(r.calls.length).toBe(2)
+    r.calls[1].done([])
+    await h
+  })
+  it('a manual update does not stay queued behind a swap that waits for a session', async () => {
+    const r = rig()
+    const d = daily(r)
+    await flush()
+    r.busy = true
+    const swap = r.calls[0].swap()
+    await flush()
+    const manual = r.hc.updateTools({ waitForIdle: false })
+    await r.wake(0)
+    await swap
+    expect(r.swaps).toBe(1)
+    r.calls[0].done(['ani-cli'])
+    await d
+    await flush()
+    expect(r.calls.length).toBe(2)
+    r.calls[1].done([])
+    await manual
   })
 })

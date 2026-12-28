@@ -51,24 +51,62 @@ export function createHealthCheck({
   const clearRecord = () => {
     try { store.clear() } catch (e) { warn('record clear', e) }
   }
+  // One update lock: updates never overlap; a rejection does not poison the chain.
+  let updateChain = Promise.resolve()
+  // True while a health check waits for its update; only then do updates change the published state.
+  let checkUpdating = false
+  // True while any update is replacing tools.
+  let replacing = false
+  // Queued user-triggered updates: they ignore sessions, so nothing ahead of them keeps waiting for one.
+  let urgent = 0
+
+  const publishUpdate = (waiting) => {
+    if (state.reason !== 'updating' || Boolean(state.waiting) !== waiting) set(healthState('updating', waiting ? { waiting } : {}))
+  }
+
   // Never update tools while an ani-cli session is alive.
   // onBusy runs on every busy poll (before each sleep).
-  const waitIdle = async (onBusy) => {
-    while (isBusy()) {
+  const waitIdle = async (onBusy, skip = () => false) => {
+    while (isBusy() && !skip()) {
       if (onBusy) onBusy()
       await sleep(BUSY_POLL_MS)
     }
   }
+  const waitInLock = (onBusy) => waitIdle(onBusy, () => urgent > 0)
 
-  // One update lock: updates never overlap; a rejection does not poison the chain.
-  let updateChain = Promise.resolve()
-  async function updateTools({ waitForIdle = true, onProgress, onBusy, onStart } = {}) {
+  // A session may start while the download runs: wait again right before the old tool is swapped out.
+  const beforeSwap = (onBusy) => async () => {
+    if (!isBusy() || urgent > 0) return
+    replacing = false
+    await waitInLock(() => {
+      if (checkUpdating) publishUpdate(true)
+      if (onBusy) onBusy()
+    })
+    replacing = true
+    if (checkUpdating) publishUpdate(false)
+  }
+
+  async function replaceTools({ waitForIdle, onProgress, onBusy, forCheck }) {
+    replacing = true
+    if (checkUpdating) publishUpdate(false)
+    try {
+      if (waitForIdle) return await toolManager.updateAll(AUTO_UPDATE_TOOLS, onProgress, { beforeSwap: beforeSwap(onBusy) })
+      return await (onProgress ? toolManager.updateAll(AUTO_UPDATE_TOOLS, onProgress) : toolManager.updateAll(AUTO_UPDATE_TOOLS))
+    } finally {
+      replacing = false
+      // Someone else's update ended; the health check is still waiting for its turn.
+      if (checkUpdating && !forCheck) publishUpdate(true)
+    }
+  }
+
+  async function updateTools({ waitForIdle = true, onProgress, onBusy, forCheck = false } = {}) {
     // Wait before joining the lock so a user-triggered (no-wait) update never queues behind a waiter.
     if (waitForIdle) await waitIdle(onBusy)
+    else urgent++
     const job = updateChain.then(async () => {
-      if (waitForIdle) await waitIdle(onBusy) // guards a session started meanwhile
-      if (onStart) onStart()
-      return onProgress ? toolManager.updateAll(AUTO_UPDATE_TOOLS, onProgress) : toolManager.updateAll(AUTO_UPDATE_TOOLS)
+      if (waitForIdle) await waitInLock(onBusy) // guards a session started meanwhile
+      else urgent--
+      return replaceTools({ waitForIdle, onProgress, onBusy, forCheck })
     })
     updateChain = job.catch(() => {})
     return job
@@ -87,22 +125,28 @@ export function createHealthCheck({
       return set(healthState('ok'))
     }
     if (first === 'timeout') return set(healthState('source-slow'))
-    // While only waiting for sessions to end, playing stays allowed; the update itself blocks it.
-    const setWaiting = () => { if (!state.waiting) set(healthState('updating', { waiting: true })) }
     try {
-      const job = updateTools({
-        onBusy: () => {
-          setWaiting()
-          try { onWaitIdle() } catch (e) { warn('onWaitIdle', e) }
-        },
-        onStart: () => { if (state.waiting) set(healthState('updating')) },
-      })
-      // updateTools polls once synchronously, so a busy start has already reported 'waiting' here.
-      if (!state.waiting) set(healthState('updating'))
-      const updated = await job
+      checkUpdating = true
+      let updated
+      try {
+        const job = updateTools({
+          forCheck: true,
+          // While only waiting for sessions to end, playing stays allowed; replacing tools blocks it.
+          onBusy: () => {
+            if (!replacing) publishUpdate(true)
+            try { onWaitIdle() } catch (e) { warn('onWaitIdle', e) }
+          },
+        })
+        // updateTools polls once synchronously, so a busy start has already reported 'waiting' here.
+        if (!state.waiting) publishUpdate(false)
+        updated = await job
+      } finally {
+        checkUpdating = false
+      }
       // Someone else may have updated while we waited.
       const after = fingerprint()
       if (updated.length > 0 || HEALTH_TOOLS.some((id) => after[id] !== before[id])) {
+        set(healthState('checking')) // nothing is being replaced any more, so playing is allowed again
         const second = await safeTest()
         if (second === 'ok') {
           writeRecord(after)
