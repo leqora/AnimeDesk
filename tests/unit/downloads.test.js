@@ -2,27 +2,48 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createDownloads, parseProgress } from '../../src/main/downloads.js'
+import { createDownloads as createRealDownloads } from '../../src/main/downloads.js'
 
-let base, sessions, aniCli, dl, changes
+let base, sessions, aniCli, dl, changes, fetches, fetcher
+// Every queue in this file gets the fake fetcher unless a test brings its own.
+const createDownloads = (opts) => createRealDownloads({ fetcher, ...opts })
+function fakeFetcher() {
+  fetches = []
+  return {
+    fetch: vi.fn((opts) => {
+      let resolve
+      const done = new Promise((r) => { resolve = r })
+      const fail = (error) => resolve({ ok: false, error, path: null })
+      const f = {
+        opts, done, fail, kill: vi.fn(() => fail('cancelled')),
+        succeed: () => {
+          const out = path.join(opts.dir, `${opts.info.title.replace(/[<>:"/\\|?*]/g, '_')} Episode ${opts.info.episode}.mp4`)
+          fs.writeFileSync(out, 'video')
+          resolve({ ok: true, error: null, path: out })
+        },
+      }
+      fetches.push(f)
+      return f
+    }),
+  }
+}
 function fakeAniCli() {
   sessions = []
   return {
     startSession: vi.fn((opts) => {
       let finish
-      // Real ani-cli never creates the folder, so it must already exist when the session starts.
-      const s = { opts, dirExisted: fs.existsSync(opts.downloadDir), done: new Promise((r) => { finish = r }), kill: vi.fn(() => finish({ ok: false, error: 'cancelled' })) }
-      s.finish = (ok = true, writeFile = true) => {
-        if (ok && writeFile) {
-          // ani-cli names the file after its own raw title; like yt-dlp, parent folders of the output
-          // are created (a "/" in the title makes a subfolder). NTFS forbids ":" so the fake swaps it.
-          const out = path.join(opts.downloadDir, `${opts.query.replace(/:/g, ' ')} Episode ${opts.episodes}.mp4`)
-          fs.mkdirSync(path.dirname(out), { recursive: true })
-          fs.writeFileSync(out, 'video')
-        }
-        finish(ok ? { ok: true, error: null } : { ok: false, error: 'unknown' })
+      const s = { opts, done: new Promise((r) => { finish = r }), kill: vi.fn(() => finish({ ok: false, error: 'cancelled' })) }
+      s.play = () => opts.onPlay({ args: ['--referrer=https://ref.example/', `--force-media-title=${opts.query} Episode ${opts.episodes}`, 'https://cdn.example/v.m3u8'] })
+      // ok + download: ani-cli finds the link, AnimeDesk fetches it, ani-cli exits
+      s.finish = (ok = true, download = true) => {
+        if (!ok) return finish({ ok: false, error: 'unknown' })
+        if (!download) return finish({ ok: true, error: null })
+        const played = s.play()
+        fetches.at(-1).succeed()
+        played.then((code) => { s.code = code; finish({ ok: true, error: null }) })
       }
       s.fail = (error) => finish({ ok: false, error })
+      s.end = (ok) => finish({ ok, error: ok ? null : 'unknown' })
       sessions.push(s)
       return s
     }),
@@ -33,17 +54,10 @@ const flush = () => new Promise((r) => setTimeout(r, 10))
 beforeEach(() => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), 'animedesk-dls-'))
   aniCli = fakeAniCli()
+  fetcher = fakeFetcher()
   changes = 0
   let n = 0
   dl = createDownloads({ file: path.join(base, 'downloads.json'), aniCli, onChange: () => changes++, uuid: () => `d${++n}`, now: () => '2026-10-01T00:00:00Z' })
-})
-
-describe('parseProgress', () => {
-  it('reads yt-dlp percentages', () => {
-    expect(parseProgress('[download]  42.3% of ~ 250.00MiB at 3.00MiB/s ETA 01:02')).toBe(42.3)
-    expect(parseProgress('[download] 100% of 10.00MiB')).toBe(100)
-    expect(parseProgress('[hlsnative] Downloading m3u8 manifest')).toBeNull()
-  })
 })
 
 describe('downloads', () => {
@@ -72,17 +86,22 @@ describe('downloads', () => {
     dl.enqueue({ title: 'Re:Zero', aniCliTitle: 'Re:Zero', episodes: ['1', '2'], dir: base })
     expect(aniCli.startSession).toHaveBeenCalledTimes(1)
     const opts = sessions[0].opts
-    expect(opts).toMatchObject({ query: 'Re:Zero', player: 'download', episodes: '1', downloadDir: path.join(base, 'Re Zero') })
+    expect(opts).toMatchObject({ query: 'Re:Zero', player: 'play', episodes: '1' })
     await expect(opts.onMenu({ prompt: 'Select anime: ', lines: ['1 Other', '2 Re:Zero'] })).resolves.toBe('2 Re:Zero')
     expect(dl.queueItems().map((i) => i.status)).toEqual(['downloading', 'queued'])
-    opts.onLine('[download]  42.0% of 10MiB')
+    const played = sessions[0].play()
+    expect(fetches[0].opts.dir).toBe(path.join(base, 'Re Zero'))
+    expect(fetches[0].opts.info).toMatchObject({ title: 'Re:Zero', episode: '1', url: 'https://cdn.example/v.m3u8' })
+    fetches[0].opts.onPercent(42)
     expect(dl.queueItems()[0].percent).toBe(42)
-    sessions[0].finish()
+    fetches[0].succeed()
+    await expect(played).resolves.toBe(0)
+    sessions[0].end(true)
     await flush()
     expect(aniCli.startSession).toHaveBeenCalledTimes(2)
     expect(dl.queueItems().map((i) => i.status)).toEqual(['done', 'downloading'])
     const [entry] = dl.listDownloaded()
-    expect(entry).toMatchObject({ title: 'Re:Zero', episode: '1', path: path.join(base, 'Re Zero', 'Re Zero Episode 1.mp4'), size: 5, missing: false })
+    expect(entry).toMatchObject({ title: 'Re:Zero', episode: '1', path: path.join(base, 'Re Zero', 'Re_Zero Episode 1.mp4'), size: 5, missing: false })
     expect(changes).toBeGreaterThan(0)
   })
   it('does not queue the same episode twice', () => {
@@ -120,13 +139,10 @@ describe('downloads', () => {
     dl.retryFailed()
     expect(dl.queueItems().map((i) => i.status)).toEqual(['downloading', 'queued'])
   })
-  it('creates the series folder before starting and finds files in nested folders', async () => {
+  it('creates the series folder before the fetch', () => {
     dl.enqueue({ title: 'Fate/stay night', aniCliTitle: 'Fate/stay night', episodes: ['1'], dir: base })
-    expect(sessions[0].dirExisted).toBe(true)
-    sessions[0].finish()
-    await flush()
-    expect(dl.queueItems()[0]).toMatchObject({ status: 'done', error: null })
-    expect(dl.listDownloaded()[0].path).toBe(path.join(base, 'Fate stay night', 'Fate', 'stay night Episode 1.mp4'))
+    sessions[0].play()
+    expect(fs.existsSync(path.join(base, 'Fate stay night'))).toBe(true)
   })
   it('marks an item as error and moves on when the session cannot start (tool missing)', () => {
     const real = aniCli.startSession.getMockImplementation()
@@ -138,10 +154,8 @@ describe('downloads', () => {
   })
   it('keeps the queue across an app restart, paused, without finished items', async () => {
     dl.enqueue({ title: 'A', aniCliTitle: 'A', episodes: ['1', '2', '3'], dir: base })
-    sessions[0].opts.onLine('[download]  40.0% of 10MiB')
     sessions[0].finish()
     await flush()
-    sessions[1].opts.onLine('[download]  25.0% of 10MiB')
     // app closes here (episode 2 downloading, 3 queued) and starts again
     const after = createDownloads({ file: path.join(base, 'downloads.json'), aniCli: fakeAniCli() })
     expect(after.queueItems().map((i) => [i.episode, i.status])).toEqual([['2', 'paused'], ['3', 'paused']])
@@ -178,7 +192,7 @@ describe('downloads', () => {
     expect(dl.queueItems()[0]).toMatchObject({ status: 'error', error: 'unknown' })
     expect(aniCli.startSession).toHaveBeenCalledTimes(2)
   })
-  it('reports file-not-found when ani-cli succeeded but no file exists', async () => {
+  it('reports file-not-found when ani-cli succeeded without ever playing', async () => {
     dl.enqueue({ title: 'A', aniCliTitle: 'A', episodes: ['1'], dir: base })
     sessions[0].finish(true, false)
     await flush()
@@ -416,7 +430,7 @@ describe('downloads waiting and timed retries', () => {
   it('a session ending after dispose does not start the next item', async () => {
     add(w, { episodes: ['1', '2'] })
     w.dispose()
-    sessions[0].finish(true)
+    sessions[0].end(true)
     await flush()
     expect(aniCli.startSession).toHaveBeenCalledTimes(1)
     expect(w.queueItems()[1].status).toBe('queued')
@@ -495,5 +509,75 @@ describe('typographic title variants', () => {
     await flush()
     expect(dl.enqueue({ title: "Journey's End", aniCliTitle: "Journey's End", episodes: [1], dir }).map((i) => i.status)).toEqual(['done'])
     expect(dl.listDownloaded().map((e) => e.title)).toEqual(['Journey’s End'])
+  })
+})
+
+describe('downloads fetching through the proxy', () => {
+  const add = (episodes = ['1', '2'], extra = {}) => dl.enqueue({ title: 'Show', aniCliTitle: 'Show', episodes, dir: base, ...extra })
+  it('answers 1 and fails the item when the file was cut; an auto item waits', async () => {
+    add(['1'], { auto: true })
+    const played = sessions[0].play()
+    fetches[0].fail('incomplete')
+    await expect(played).resolves.toBe(1)
+    sessions[0].end(false)
+    await flush()
+    expect(dl.queueItems()[0]).toMatchObject({ status: 'waiting', error: 'incomplete' })
+    expect(dl.listDownloaded()).toEqual([])
+    dl.dispose()
+  })
+  it('keeps the fetch result even when ani-cli exits with an error', async () => {
+    add(['1'])
+    sessions[0].play()
+    sessions[0].end(false)
+    fetches[0].succeed()
+    await flush()
+    expect(dl.queueItems()[0].status).toBe('done')
+  })
+  it.each(['pause', 'cancel'])('%s during the fetch kills it and starts the next item', async (action) => {
+    add()
+    sessions[0].play()
+    dl[action](dl.queueItems()[0].id)
+    await flush()
+    expect(fetches[0].kill).toHaveBeenCalled()
+    expect(sessions[0].kill).toHaveBeenCalled()
+    expect(aniCli.startSession).toHaveBeenCalledTimes(2)
+    expect(dl.queueItems().at(-1).status).toBe('downloading')
+  })
+  it('never starts the fetcher for an item stopped before the link arrived', async () => {
+    add(['1'])
+    const id = dl.queueItems()[0].id
+    sessions[0].kill.mockImplementation(() => {}) // ani-cli is still dying
+    dl.pause(id)
+    await expect(sessions[0].play()).resolves.toBe(1)
+    dl.resume(id)
+    await expect(sessions[0].play()).resolves.toBe(1)
+    expect(fetcher.fetch).not.toHaveBeenCalled()
+  })
+  it('dispose kills the fetch and keeps the item to be restored', async () => {
+    add()
+    sessions[0].play()
+    dl.dispose()
+    await flush()
+    expect(fetches[0].kill).toHaveBeenCalled()
+    expect(sessions[0].kill).toHaveBeenCalled()
+    expect(dl.queueItems().map((i) => i.status)).toEqual(['downloading', 'queued'])
+    expect(createDownloads({ file: path.join(base, 'downloads.json'), aniCli: fakeAniCli() }).queueItems().map((i) => i.status)).toEqual(['paused', 'paused'])
+  })
+  it('protects registered files and never records one path twice', async () => {
+    add(['1'])
+    sessions[0].finish()
+    await flush()
+    const [entry] = dl.listDownloaded()
+    dl.enqueue({ title: 'Other', aniCliTitle: 'Other', episodes: ['1'], dir: base })
+    sessions[1].play()
+    expect(fetches[1].opts.isProtected(entry.path)).toBe(true)
+    expect(fetches[1].opts.isProtected(path.join(base, 'Show', 'else.mp4'))).toBe(false)
+    fetches[1].opts.dir = path.dirname(entry.path)
+    fetches[1].opts.info = { title: 'Show', episode: '1' }
+    fetches[1].succeed()
+    sessions[1].end(true)
+    await flush()
+    expect(dl.listDownloaded()).toHaveLength(1)
+    expect(fs.existsSync(entry.path)).toBe(true)
   })
 })

@@ -204,8 +204,10 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       if (!media && (entry || looksLikePlaylist(type, url))) {
         const text = await up.text()
         if (text.trimStart().startsWith('#EXTM3U')) {
-          return res.writeHead(up.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' })
-            .end(playlistBody(pb, id, kind, text, up.url || url))
+          const body = playlistBody(pb, id, kind, text, up.url || url)
+          // ffmpeg (downloads) calls a chunked playlist an I/O error once the episode ends, so state the length
+          return res.writeHead(up.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store' })
+            .end(body)
         }
         return res.writeHead(up.status, { ...CORS, 'Content-Type': type || 'application/octet-stream' }).end(text)
       }
@@ -213,7 +215,8 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       for (const h of ['content-length', 'content-range', 'accept-ranges']) { const v = up.headers.get(h); if (v) out[h] = v }
       res.writeHead(up.status, out)
       if (req.method === 'HEAD' || !up.body) return res.end()
-      Readable.fromWeb(up.body).on('error', () => res.destroy()).pipe(res)
+      // a body that breaks off is a failed segment too, unless it was our own client that left
+      Readable.fromWeb(up.body).on('error', () => { if (!ac.signal.aborted && up.status < 400) countFailure(); res.destroy() }).pipe(res)
     } catch {
       if (!res.headersSent) { countFailure(); res.writeHead(502, CORS).end() }
       else res.destroy()
