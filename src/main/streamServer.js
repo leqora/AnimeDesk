@@ -50,9 +50,16 @@ function dropAudio(text) {
     .join('\n')
 }
 
+// Retry-After is either seconds or an HTTP date; anything else counts as absent.
+function retryAfterSeconds(header) {
+  if (/^\s*\d+\s*$/.test(header ?? '')) return Number(header)
+  const at = /^\s*(Mon|Tue|Wed|Thu|Fri|Sat|Sun)/i.test(header ?? '') ? Date.parse(/GMT/i.test(header) ? header : `${header} GMT`) : NaN
+  return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - Date.now()) / 1000))
+}
+
 // How long to wait after a 429 before attempt number `tried + 1`.
 function retryDelay(download, tried, header) {
-  const asked = /^\s*\d+\s*$/.test(header ?? '') ? Number(header) : null
+  const asked = retryAfterSeconds(header)
   if (!download) return Math.min(asked ?? 1, 5) * 1000
   return Math.min(Math.max(DOWNLOAD_WAITS[tried - 1], asked ?? 0), 15) * 1000
 }
@@ -65,6 +72,43 @@ export function abortableSleep(ms, signal) {
     const timer = setTimeout(done, ms)
     signal.addEventListener('abort', done, { once: true })
   })
+}
+
+const SNIFF_BYTES = 1024
+const BOM = '\xEF\xBB\xBF'
+
+// true / false, or null while the bytes so far could still be the start of a playlist.
+function playlistStart(buf) {
+  const head = buf.toString('latin1', 0, SNIFF_BYTES)
+  if (head.length < BOM.length && BOM.startsWith(head)) return null
+  const rest = head.replace(/^(?:\xEF\xBB\xBF)?[ \t\r\n]*/, '')
+  if (rest.length >= 7) return rest.startsWith('#EXTM3U')
+  return buf.length < SNIFF_BYTES && '#EXTM3U'.startsWith(rest) ? null : false
+}
+
+// Reads just enough of a body to tell a playlist from anything else. A playlist comes back as text;
+// otherwise `body` replays the bytes already read and streams on.
+async function sniffBody(source) {
+  const reader = source.getReader()
+  const chunks = []
+  let head = Buffer.alloc(0)
+  let verdict = null
+  let done = false
+  while (verdict === null && !done) {
+    const r = await reader.read()
+    done = r.done
+    if (r.value) { chunks.push(r.value); head = Buffer.concat([head, r.value]); verdict = playlistStart(head) }
+  }
+  if (verdict) {
+    for (let r = await reader.read(); !r.done; r = await reader.read()) chunks.push(r.value)
+    return { text: new TextDecoder().decode(Buffer.concat(chunks)) }
+  }
+  const body = new ReadableStream({
+    start: (c) => { for (const chunk of chunks) c.enqueue(chunk) },
+    pull: async (c) => { const r = await reader.read(); if (r.done) c.close(); else c.enqueue(r.value) },
+    cancel: (reason) => reader.cancel(reason),
+  })
+  return { text: null, body }
 }
 
 // pipeline destroys the read stream on client abort and swallows read errors (no fd leak, no uncaught 'error').
@@ -160,14 +204,15 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
     if (pb.origin) headers.Origin = pb.origin
     if (req.headers.range) headers.Range = req.headers.range
     // Segments get one more try (CDN hiccups); playlists and subtitles are re-requested by hls.js itself.
-    // Rate limits are waited out for /r/ only: the frame preview (/p/) must not add to them.
-    const segment = kind === 'r' || kind === 'p'
+    // Rate limits are waited out for what playback needs: the frame preview must not add to them.
+    const waitsOutLimits = kind === 'r' || kind === 'playlist' || kind === 'master'
     const entry = kind === 'playlist' || kind === 'master' || kind === 'preview'
     const download = pb.patience === 'download'
-    const maxLimited = kind !== 'r' ? 1 : download ? DOWNLOAD_WAITS.length + 1 : 2
-    const countFailure = () => { if (kind === 'r') pb.failed++ }
+    const maxLimited = !waitsOutLimits ? 1 : download ? DOWNLOAD_WAITS.length + 1 : 2
+    let counted = false
+    const countFailure = () => { if (waitsOutLimits && !counted) { counted = true; pb.failed++ } }
     const drop = async (r) => { try { await r.body?.cancel() } catch { /* already closed */ } }
-    let errorsLeft = segment ? 2 : 1
+    let errorsLeft = kind === 'r' ? 2 : 1
     let limited = 0
     let up = null
     let failure = 'network'
@@ -198,11 +243,17 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       }
       if (up.status >= 400) countFailure()
       // hls.js never retries a 4xx, but it does retry a 503
-      if (kind === 'r' && up.status === 429) { await drop(up); return res.writeHead(503, CORS).end() }
+      if (waitsOutLimits && up.status === 429) { await drop(up); return res.writeHead(503, CORS).end() }
       // some CDNs label playlists video/x-mpegurl; any other video/* answer is media and stays binary
-      const media = entry && /^video\//i.test(type) && !/mpegurl/i.test(type)
-      if (!media && (entry || looksLikePlaylist(type, url))) {
-        const text = await up.text()
+      const video = /^video\//i.test(type) && !/mpegurl/i.test(type)
+      let body = up.body
+      let text = null
+      if (!(entry && video) && looksLikePlaylist(type, url)) text = await up.text()
+      // neither type nor URL says playlist: the first bytes do (only an answer from the start of the file can)
+      else if (!video && body && req.method !== 'HEAD' && (up.status === 200 || /^bytes 0-/.test(up.headers.get('content-range') ?? ''))) {
+        ({ text, body } = await sniffBody(body))
+      }
+      if (text != null) {
         if (text.trimStart().startsWith('#EXTM3U')) {
           return res.writeHead(up.status, { ...CORS, 'Content-Type': 'application/vnd.apple.mpegurl', 'Cache-Control': 'no-store' })
             .end(playlistBody(pb, id, kind, text, up.url || url))
@@ -212,8 +263,8 @@ export function createStreamServer({ fetchImpl = fetch, userAgent = DEFAULT_USER
       const out = { ...CORS, 'Content-Type': type || 'application/octet-stream' }
       for (const h of ['content-length', 'content-range', 'accept-ranges']) { const v = up.headers.get(h); if (v) out[h] = v }
       res.writeHead(up.status, out)
-      if (req.method === 'HEAD' || !up.body) return res.end()
-      Readable.fromWeb(up.body).on('error', () => res.destroy()).pipe(res)
+      if (req.method === 'HEAD' || !body) return res.end()
+      Readable.fromWeb(body).on('error', () => res.destroy()).pipe(res)
     } catch {
       if (!res.headersSent) { countFailure(); res.writeHead(502, CORS).end() }
       else res.destroy()

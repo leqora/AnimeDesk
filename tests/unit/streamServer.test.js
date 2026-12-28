@@ -543,3 +543,133 @@ describe('streamServer rate limits and preview', () => {
     expect(locals(await (await fetch(variant)).text())[0]).toMatch(/\/p\/\d+$/)
   })
 })
+
+describe('streamServer entry playlists, preview and binary answers', () => {
+  let waits, proxy
+  beforeEach(async () => {
+    waits = []
+    proxy = createStreamServer({ sleep: async (ms) => { waits.push(ms) } })
+    await proxy.start()
+  })
+  afterEach(() => proxy.stop())
+  const media = () => `#EXTM3U\n#EXTINF:10,\n${upBase}/seg/a.jpg\n#EXT-X-ENDLIST\n`
+  const limited = (path, times, headers = {}) => {
+    const hits = { n: 0 }
+    routes[path] = (req, res) => (++hits.n <= times ? res.writeHead(429, headers).end() : res.writeHead(200, M3U8).end(media()))
+    return hits
+  }
+  const register = (over = {}) => proxy.register({ url: `${upBase}/e/index.m3u8`, ...over })
+
+  it.each([['playlist', null], ['master', 'audio']])('waits out a 429 on /%s', async (route, audio) => {
+    const hits = limited('/e/index.m3u8', 1, { 'Retry-After': '2' })
+    const reg = register({ audioUrl: audio && `${upBase}/a/index.m3u8` })
+    expect(reg.playlistUrl.endsWith(`/${route}`)).toBe(true)
+    const res = await fetch(reg.playlistUrl)
+    expect(res.status).toBe(200)
+    expect((await res.text()).startsWith('#EXTM3U')).toBe(true)
+    expect(hits.n).toBe(2)
+    expect(waits).toEqual([2000])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 0 })
+  })
+  it.each([['player', null, 2], ['player', 'audio', 2], ['download', null, 6], ['download', 'audio', 6]])('%s gives up on a limited entry playlist with 503 (audio: %s)', async (patience, audio, requests) => {
+    const hits = limited('/e/index.m3u8', 99)
+    const reg = register({ patience, audioUrl: audio && `${upBase}/a/index.m3u8` })
+    expect((await fetch(reg.playlistUrl)).status).toBe(503)
+    expect(hits.n).toBe(requests)
+    expect(waits).toHaveLength(requests - 1)
+    expect(proxy.stats(reg.id)).toEqual({ failed: 1 })
+  })
+  it('asks only once for a limited preview or subtitle, even for a download', async () => {
+    const list = limited('/e/index.m3u8', 99)
+    const subs = limited('/s.vtt', 99)
+    const reg = register({ patience: 'download', subUrl: `${upBase}/s.vtt` })
+    expect((await fetch(reg.previewUrl)).status).toBe(429)
+    expect((await fetch(reg.subtitleUrl)).status).toBe(429)
+    expect([list.n, subs.n, waits.length]).toEqual([1, 1, 0])
+    expect(proxy.stats(reg.id)).toEqual({ failed: 0 })
+  })
+  it('sends the preview exactly one request on a 5xx', async () => {
+    let n = 0
+    routes['/e/index.m3u8'] = (req, res) => res.writeHead(200, M3U8).end(media())
+    routes['/seg/a.jpg'] = (req, res) => { n++; res.writeHead(502).end() }
+    const reg = register()
+    const segment = locals(await (await fetch(reg.previewUrl)).text())[0]
+    expect((await fetch(segment)).status).toBe(502)
+    expect(n).toBe(1)
+  })
+  it('sends the preview exactly one request on a network error', async () => {
+    const asked = []
+    const flaky = createStreamServer({ fetchImpl: async (url) => { asked.push(url); if (url.endsWith('.jpg')) throw new Error('reset'); return new Response(media(), { headers: M3U8 }) } })
+    await flaky.start()
+    try {
+      const reg = flaky.register({ url: 'https://cdn.example/index.m3u8' })
+      const segment = locals(await (await fetch(reg.previewUrl)).text())[0]
+      expect((await fetch(segment)).status).toBe(502)
+      expect(asked.filter((u) => u.endsWith('.jpg'))).toHaveLength(1)
+    } finally { await flaky.stop() }
+  })
+  it.each([
+    ['a date ahead', () => new Date(Date.now() + 3000).toUTCString(), 1500, 3000],
+    ['a date past the cap', () => new Date(Date.now() + 600000).toUTCString(), 5000, 5000],
+    ['a date gone by', () => new Date(Date.now() - 60000).toUTCString(), 0, 0],
+    ['an unparsable value', () => '1.5', 1000, 1000],
+  ])('reads Retry-After given as %s', async (_name, header, min, max) => {
+    limited('/e/index.m3u8', 1, { 'Retry-After': header() })
+    expect((await fetch(register().playlistUrl)).status).toBe(200)
+    expect(waits).toHaveLength(1)
+    expect(waits[0]).toBeGreaterThanOrEqual(min)
+    expect(waits[0]).toBeLessThanOrEqual(max)
+  })
+  it('counts one request once even when reading its error answer fails too', async () => {
+    const broken = createStreamServer({ fetchImpl: async () => ({ status: 500, headers: new Headers(M3U8), body: null, text: async () => { throw new Error('cut') } }) })
+    await broken.start()
+    try {
+      const reg = broken.register({ url: 'https://cdn.example/index.m3u8' })
+      expect((await fetch(reg.playlistUrl)).status).toBe(502)
+      expect(broken.stats(reg.id)).toEqual({ failed: 1 })
+    } finally { await broken.stop() }
+  })
+
+  const binary = Buffer.from(Array.from({ length: 70000 }, (_, i) => (i * 7 + 128) % 256))
+  const file = (type) => (req, res) => {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '')
+    const start = m ? Number(m[1]) : 0
+    const end = m && m[2] ? Number(m[2]) : binary.length - 1
+    const head = { 'Content-Type': type, 'Content-Length': end - start + 1, ...(m && { 'Content-Range': `bytes ${start}-${end}/${binary.length}` }) }
+    res.writeHead(m ? 206 : 200, head).end(binary.subarray(start, end + 1))
+  }
+  it.each([null, 'bytes=0-', 'bytes=0-3', 'bytes=100-199'])('pipes a non-video file byte for byte (Range: %s)', async (range) => {
+    routes['/file'] = file('application/octet-stream')
+    const reg = proxy.register({ url: `${upBase}/file` })
+    const res = await fetch(reg.playlistUrl, { headers: range ? { Range: range } : {} })
+    const [, from, to] = /(\d+)-(\d*)/.exec(range ?? '0-')
+    const expected = binary.subarray(Number(from), to ? Number(to) + 1 : undefined)
+    expect(res.status).toBe(range ? 206 : 200)
+    expect(res.headers.get('content-length')).toBe(String(expected.length))
+    expect(Buffer.from(await res.arrayBuffer()).equals(expected)).toBe(true)
+  })
+  it('pipes a short answer that only starts like a playlist', async () => {
+    routes['/file'] = (req, res) => res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end('#EXT')
+    expect(await (await fetch(proxy.register({ url: `${upBase}/file` }).playlistUrl)).text()).toBe('#EXT')
+  })
+  it('starts piping before the whole file has arrived', async () => {
+    let finish
+    routes['/file'] = (req, res) => { res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); res.write(binary.subarray(0, 1000)); finish = () => res.end() }
+    const res = await fetch(proxy.register({ url: `${upBase}/file` }).playlistUrl)
+    const reader = res.body.getReader()
+    expect((await reader.read()).value.length).toBeGreaterThan(0)
+    finish()
+    while (!(await reader.read()).done) { /* drain */ }
+  })
+  it.each(['', '\uFEFF', '\r\n  '])('rewrites a playlist served as octet-stream (lead %j)', async (lead) => {
+    const octet = { 'Content-Type': 'application/octet-stream' }
+    routes['/list'] = (req, res) => { res.writeHead(200, octet); res.write(lead + '#EX'); setTimeout(() => res.end(`TM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nvariant\n`), 20) }
+    routes['/variant'] = (req, res) => res.writeHead(200, octet).end(media())
+    const reg = proxy.register({ url: `${upBase}/list` })
+    const res = await fetch(reg.playlistUrl)
+    expect(res.headers.get('content-type')).toBe('application/vnd.apple.mpegurl')
+    const variant = locals(await res.text())[0]
+    expect(variant).toMatch(/\/r\/\d+$/)
+    expect(locals(await (await fetch(variant)).text())[0]).toMatch(/\/r\/\d+$/)
+  })
+})
